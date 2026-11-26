@@ -307,6 +307,11 @@ def test_async_labels_edits_after_slice_read(
 @pytest.mark.usefixtures('_enable_async')
 def test_async_labels_edits_before_and_after_read(make_napari_viewer, qtbot):
     zarr = pytest.importorskip('zarr')
+    from napari.settings import get_settings
+
+    # The edit must be written while the only worker still reads the image,
+    # so that the Labels request has not started reading yet.
+    get_settings().experimental.async_slicing_workers = 1
     viewer = make_napari_viewer()
     shape = (5, 32, 32)
     slow_data = LockableData(np.zeros(shape))
