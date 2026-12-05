@@ -723,24 +723,26 @@ class VispyCanvas:
 
         # The canvas corners in full world coordinates (i.e. across all layers).
         viewbox_corners_world = self._viewbox_corners_in_world
-        for layer in self.viewer.layers:
-            # The following condition should mostly be False. One case when it can
-            # be True is when a callback connected to self.viewer.dims.events.ndisplay
-            # is executed before layer._slice_input has been updated by another callback
-            # (e.g. when changing self.viewer.dims.ndisplay from 3 to 2).
-            displayed_sorted = sorted(layer._slice_input.displayed)
-            nd = len(displayed_sorted)
-            if nd > self.viewer.dims.ndisplay:
-                displayed_axes = displayed_sorted
-            else:
-                displayed_axes = list(self.viewer.dims.displayed[-nd:])
-            layer._update_draw(
-                scale_factor=1 / self.viewer.scene.camera.zoom,
-                corner_pixels_displayed=viewbox_corners_world[
-                    :, displayed_axes
-                ],
-                shape_threshold=self._current_viewbox_size[::-1],
-            )
+        # Layers that reload for this view are read and shown together.
+        with self.viewer._layer_slicer.frame():
+            for layer in self.viewer.layers:
+                # The following condition should mostly be False. One case when it can
+                # be True is when a callback connected to self.viewer.dims.events.ndisplay
+                # is executed before layer._slice_input has been updated by another callback
+                # (e.g. when changing self.viewer.dims.ndisplay from 3 to 2).
+                displayed_sorted = sorted(layer._slice_input.displayed)
+                nd = len(displayed_sorted)
+                if nd > self.viewer.dims.ndisplay:
+                    displayed_axes = displayed_sorted
+                else:
+                    displayed_axes = list(self.viewer.dims.displayed[-nd:])
+                layer._update_draw(
+                    scale_factor=1 / self.viewer.scene.camera.zoom,
+                    corner_pixels_displayed=viewbox_corners_world[
+                        :, displayed_axes
+                    ],
+                    shape_threshold=self._current_viewbox_size[::-1],
+                )
 
     def _on_vispy_size_change(self, event: ResizeEvent) -> None:
         """Called whenever canvas is resized on the vispy/gui side.

@@ -311,7 +311,7 @@ def test_async_slice_response_applied_on_main_thread(
 
 
 @pytest.mark.usefixtures('_enable_async')
-def test_async_slice_stale_response_not_applied(
+def test_async_slice_read_step_shown_before_newer_step(
     make_napari_viewer, qtbot, rng, monkeypatch
 ):
     viewer = make_napari_viewer()
@@ -335,13 +335,14 @@ def test_async_slice_stale_response_not_applied(
         qtbot.waitUntil(
             lambda: any(
                 task.running()
-                for task in viewer._layer_slicer._task_to_requests
+                for task in viewer._layer_slicer._unfinished
             )
         )
         viewer.dims.current_step = (2, 0, 0)
 
     qtbot.waitUntil(lambda: image.loaded)
-    assert applied_z == [2]
+    # The step being read is shown once read, then the newest step.
+    assert applied_z == [1, 2]
 
 
 @pytest.mark.usefixtures('_enable_async')
@@ -523,6 +524,118 @@ def test_async_edit_hidden_image_with_pending_slice(make_napari_viewer, qtbot):
     image.visible = True
     qtbot.waitUntil(lambda: image.loaded)
     np.testing.assert_array_equal(image._slice.image.raw, new_data)
+
+
+@pytest.mark.usefixtures('_enable_async')
+@pytest.mark.usefixtures('_enable_async')
+def test_pending_plane_after_axis_reorder(make_napari_viewer, qtbot):
+    viewer = make_napari_viewer()
+    data = LockableData(np.arange(60).reshape(3, 4, 5))
+    image = viewer.add_image(data, contrast_limits=(0, 60))
+    qtbot.waitUntil(lambda: image.loaded)
+    viewer.dims.set_current_step(0, 0)
+    viewer._layer_slicer.wait_until_idle(5)
+    updates = []
+    image.events.set_data.connect(
+        lambda: updates.append(image._slice_input.order)
+    )
+    with data.lock:
+        viewer.dims.order = (1, 0, 2)
+        QCoreApplication.processEvents()
+        assert not updates
+    qtbot.waitUntil(lambda: image.loaded)
+    assert updates
+    assert all(order == (1, 0, 2) for order in updates)
+
+
+@pytest.mark.usefixtures('_enable_async')
+@pytest.mark.parametrize('newer', ['sync', 'remove'])
+def test_async_late_plane_cannot_replace_current_view(
+    make_napari_viewer, qtbot, monkeypatch, newer
+):
+    viewer = make_napari_viewer()
+    volume = np.arange(60, dtype=np.float32).reshape(3, 4, 5)
+    image = Image(volume, contrast_limits=(0, 60))
+    visual = setup_viewer_for_async_slicing(viewer, image)
+    slicer = viewer._layer_slicer
+
+    # Let the older request finish only after the newer plane is on screen.
+    # Navigate towards decreasing Z, where comparing plane numbers is wrong.
+    started = threading.Event()
+    release = threading.Event()
+    make_request = image._slicing_state._make_slice_request
+
+    def make_blocked_request(dims):
+        request = make_request(dims)
+        if dims.current_step[0] != 2:
+            return request
+
+        def read():
+            started.set()
+            assert release.wait(10)
+            return request()
+
+        read.id = request.id
+        return read
+
+    monkeypatch.setattr(
+        image._slicing_state, '_make_slice_request', make_blocked_request
+    )
+    updates = []
+    image.events.set_data.connect(
+        lambda: updates.append(image._slice.image.raw)
+    )
+    try:
+        old_dims = viewer.dims.model_copy(update={'point': (2, 0, 0)})
+        slicer.submit(layers=[image], dims=old_dims)
+        assert started.wait(10)
+        if newer == 'remove':
+            viewer.layers.remove(image)
+        else:
+            with slicer.force_sync():
+                viewer.dims.set_current_step(0, 0)
+            wait_until_vispy_image_data_equal(qtbot, visual, volume[0])
+            assert image.loaded
+        updates.clear()
+    finally:
+        release.set()
+    slicer.wait_until_idle(10)
+    QCoreApplication.processEvents()
+    assert not updates
+    assert image.loaded
+    if newer != 'remove':
+        np.testing.assert_array_equal(image._slice.image.raw, volume[0])
+        np.testing.assert_array_equal(visual.node._data, volume[0])
+
+
+@pytest.mark.usefixtures('_enable_async')
+def test_frame_layers_presented_together(make_napari_viewer, qtbot):
+    viewer = make_napari_viewer()
+    data = np.arange(60, dtype=np.float32).reshape(3, 4, 5)
+    fast = Image(data, contrast_limits=(0, 60))
+    slow_data = LockableData(data + 100)
+    slow = Image(slow_data, contrast_limits=(100, 160))
+    fast_visual = setup_viewer_for_async_slicing(viewer, fast)
+    slow_visual = setup_viewer_for_async_slicing(viewer, slow)
+    presented = []
+    fast.events.set_data.connect(lambda: presented.append('fast'))
+    slow.events.set_data.connect(lambda: presented.append('slow'))
+    dims = viewer.dims.model_copy(update={'point': (2, 0, 0)})
+
+    with slow_data.lock:
+        [fast_future, _] = viewer._layer_slicer.submit(
+            layers=[fast, slow], dims=dims
+        )
+        # The fast layer has been read but waits for its frame.
+        qtbot.waitUntil(lambda: viewer._layer_slicer._reading.unread == 1)
+        QCoreApplication.processEvents()
+        assert not presented
+        assert not fast.loaded
+    wait_until_vispy_image_data_equal(qtbot, slow_visual, data[2] + 100)
+    np.testing.assert_array_equal(fast_visual.node._data, data[2])
+    assert presented == ['fast', 'slow']
+    assert fast.loaded
+    assert slow.loaded
 
 
 def test_callback_emitting_signal_of_deleted_qobject_is_disconnected(qapp):

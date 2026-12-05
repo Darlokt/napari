@@ -632,39 +632,39 @@ class QtViewer(QSplitter):
         logging.getLogger('napari').debug(
             'QtViewer._on_slice_ready: %s', responses
         )
+        # The slicer emits a layer's responses in request order, so a response
+        # is newer than the displayed slice unless an edit, a synchronous
+        # slice or an axis change has invalidated it since.
         for weak_layer, response in responses.items():
             layer = weak_layer()
-            if (
-                layer is not None
-                and layer._slicing_state._last_slice_id == response.request_id
+            if layer is None:
+                continue
+            state = layer._slicing_state
+            if layer not in self.layer_to_visual or state._is_for_outdated_data(
+                response.request_id
             ):
-                if layer._slicing_state._is_for_outdated_data(
-                    response.request_id
-                ):
-                    # A hidden layer may have no replacement request. Finish
-                    # its loading state without installing the obsolete view.
-                    layer._slicing_state._update_loaded_slice_id(
-                        response.request_id
-                    )
-                    continue
-                # Update the layer slice state to temporarily support behavior
-                # that depends on it.
-                layer._slicing_state._update_slice_response(response)  # pyrefly: ignore [missing-attribute]
-                # Update the layer's loaded state before everything else,
-                # because they may rely on its updated value.
-                layer._slicing_state._update_loaded_slice_id(
-                    response.request_id
-                )
-                # The rest of `Layer.refresh` after `set_view_slice`, where
-                # `set_data` notifies the corresponding vispy layer of the new
-                # slice.
-                layer.events.set_data()
-                layer._refresh_sync(
-                    data_displayed=False,
-                    thumbnail=True,
-                    highlight=True,
-                    extent=False,  # already updated via Layer.refresh()
-                )
+                # A hidden or removed layer may have no replacement request.
+                # Finish its loading state without installing the view.
+                state._update_loaded_slice_id(response.request_id)
+                continue
+            # Update the layer slice state to temporarily support behavior
+            # that depends on it.
+            state._update_slice_response(response)  # pyrefly: ignore [missing-attribute]
+            # Update the layer's loaded state before everything else,
+            # because they may rely on its updated value.
+            state._update_loaded_slice_id(response.request_id)
+            if state._is_for_outdated_data(response.request_id):
+                continue  # a loaded listener edited the layer
+            # The rest of `Layer.refresh` after `set_view_slice`, where
+            # `set_data` notifies the corresponding vispy layer of the new
+            # slice.
+            layer.events.set_data()
+            layer._refresh_sync(
+                data_displayed=False,
+                thumbnail=True,
+                highlight=True,
+                extent=False,  # already updated via Layer.refresh()
+            )
 
     def _on_active_change(self) -> None:
         """When active layer changes change keymap handler."""

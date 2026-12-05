@@ -1517,7 +1517,12 @@ class Layer(KeymapProvider, MousemapProvider, ABC, metaclass=PostInit):
             dims,
             force,
         )
-        changed = self._slicing_state.set_slice_input_from_dims(dims, force)
+        state = self._slicing_state
+        previous_request = state._last_slice_id
+        # Outstanding async responses are older than this slice.
+        state._set_data_changed()
+        changed = state.set_slice_input_from_dims(dims, force)
+        state._update_loaded_slice_id(previous_request)
         if force or changed:
             self._refresh_sync(
                 data_displayed=True,

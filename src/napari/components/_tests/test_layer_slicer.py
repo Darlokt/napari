@@ -129,7 +129,7 @@ def test_submit_emits_ready_event_when_done(layer_slicer):
     [future] = layer_slicer.submit(layers=[layer], dims=Dims())
     actual_result = _wait_for_result(future)
 
-    assert actual_result is event_result
+    assert actual_result == event_result
 
 
 def test_submit_with_one_sync_layer(layer_slicer):
@@ -285,10 +285,10 @@ def test_submit_task_to_layers_lock(layer_slicer):
 
     with layer.lock:
         [task] = layer_slicer.submit(layers=[layer], dims=dims)
-        assert task in layer_slicer._layer_to_task.values()
+        assert task in layer_slicer._unfinished
 
     assert _wait_for_response(task)[layer].id == 1
-    assert task not in layer_slicer._layer_to_task
+    assert task not in layer_slicer._unfinished
 
 
 def test_submit_exception_main_thread(layer_slicer):
@@ -349,7 +349,7 @@ def test_wait_until_idle(layer_slicer, single_threaded_executor):
         _wait_until_running(slice_future)
         # The slice task has started, but has not finished yet
         # because we are holding the layer's slicing lock.
-        assert len(layer_slicer._layer_to_task) > 0
+        assert len(layer_slicer._unfinished) > 0
         # We can't call wait_until_idle on this thread because we're
         # holding the layer's slice lock, so submit it to be executed
         # on another thread and also wait for it to start.
@@ -360,7 +360,7 @@ def test_wait_until_idle(layer_slicer, single_threaded_executor):
         _wait_until_running(wait_future)
 
     _wait_for_result(wait_future)
-    assert len(layer_slicer._layer_to_task) == 0
+    assert len(layer_slicer._unfinished) == 0
 
 
 def test_force_sync_on_sync_layer(layer_slicer):
@@ -455,6 +455,131 @@ def test_submit_after_shutdown_raises():
     layer_slicer.shutdown()
     with pytest.raises(RuntimeError):
         layer_slicer.submit(layers=[FakeAsyncLayer()], dims=Dims())
+
+
+def _record_ready(layer_slicer: _LayerSlicer) -> list[dict]:
+    frames = []
+    layer_slicer.events.ready.connect(
+        lambda event: frames.append(
+            {weak(): response.id for weak, response in event.value.items()}
+        )
+    )
+    return frames
+
+
+def test_frame_emitted_once_every_layer_is_read(layer_slicer):
+    layer1 = FakeAsyncLayer()
+    layer2 = FakeAsyncLayer()
+    frames = _record_ready(layer_slicer)
+
+    with layer2.lock:
+        future1, future2 = layer_slicer.submit(
+            layers=[layer1, layer2], dims=Dims()
+        )
+        # One worker reads layer1 first, then waits for layer2.
+        _wait_until_running(future2)
+        assert not future1.done()
+        assert frames == []
+
+    _wait_for_result(future1)
+    assert frames == [{layer1: 1, layer2: 1}]
+
+
+def test_requests_while_reading_form_the_next_frame(layer_slicer):
+    layer1 = FakeAsyncLayer()
+    layer2 = FakeAsyncLayer()
+    frames = _record_ready(layer_slicer)
+
+    with layer1.lock:
+        first1, first2 = layer_slicer.submit(
+            layers=[layer1, layer2], dims=Dims()
+        )
+        _wait_until_running(first1)
+        second1, second2 = layer_slicer.submit(
+            layers=[layer1, layer2], dims=Dims()
+        )
+        [third1] = layer_slicer.submit(layers=[layer1], dims=Dims())
+        # The frame being read keeps its requests. A newer request replaces
+        # its layer's request in the next frame.
+        assert second1.cancelled()
+        assert not first2.cancelled()
+        assert not second2.cancelled()
+
+    layer_slicer.wait_until_idle(timeout=DEFAULT_TIMEOUT_SECS)
+    assert frames == [{layer1: 1, layer2: 1}, {layer1: 3, layer2: 2}]
+    assert _wait_for_response(third1)[layer1].id == 3
+
+
+def test_failed_read_does_not_hold_its_frame(layer_slicer, monkeypatch):
+    errors = []
+    monkeypatch.setattr(
+        notification_manager,
+        'receive_error',
+        lambda exctype, value, tb, thread=None: errors.append(value),
+    )
+
+    @dataclass(frozen=True)
+    class FailingRequest(FakeSliceRequest):
+        def __call__(self) -> FakeSliceResponse:
+            raise RuntimeError('read failed')
+
+    class FailingLayer(FakeAsyncLayer):
+        def _make_slice_request(self, dims: Dims) -> FailingRequest:
+            self._slice_request_count += 1
+            return FailingRequest(id=self._slice_request_count, lock=self.lock)
+
+    failing = FailingLayer()
+    layer = FakeAsyncLayer()
+    frames = _record_ready(layer_slicer)
+
+    failed, ok = layer_slicer.submit(layers=[failing, layer], dims=Dims())
+    layer_slicer.wait_until_idle(timeout=DEFAULT_TIMEOUT_SECS)
+
+    assert frames == [{layer: 1}]
+    with pytest.raises(RuntimeError, match='read failed'):
+        failed.result()
+    assert _wait_for_response(ok)[layer].id == 1
+    assert failing.loaded
+    assert [str(error) for error in errors] == ['read failed']
+
+    [again] = layer_slicer.submit(layers=[layer], dims=Dims())
+    assert _wait_for_response(again)[layer].id == 2
+
+
+def test_frame_block_reads_separate_submits_together(layer_slicer):
+    layer1 = FakeAsyncLayer()
+    layer2 = FakeAsyncLayer()
+    frames = _record_ready(layer_slicer)
+
+    with layer_slicer.frame():
+        [future1] = layer_slicer.submit(layers=[layer1], dims=Dims())
+        [future2] = layer_slicer.submit(layers=[layer2], dims=Dims())
+        time.sleep(0.05)
+        assert not future1.running()
+        assert not future1.done()
+
+    layer_slicer.wait_until_idle(timeout=DEFAULT_TIMEOUT_SECS)
+    assert frames == [{layer1: 1, layer2: 1}]
+
+
+def test_shutdown_cancels_waiting_frame(single_threaded_executor):
+    layer_slicer = _LayerSlicer()
+    layer_slicer._force_sync = False
+    layer = FakeAsyncLayer()
+
+    with layer.lock:
+        [reading] = layer_slicer.submit(layers=[layer], dims=Dims())
+        _wait_until_running(reading)
+        [waiting] = layer_slicer.submit(layers=[layer], dims=Dims())
+        shutdown = single_threaded_executor.submit(layer_slicer.shutdown)
+        _wait_until_running(shutdown)
+        while not layer_slicer._shutdown:
+            time.sleep(0.01)
+
+    _wait_for_result(shutdown)
+    assert waiting.cancelled()
+    assert _wait_for_response(reading)[layer].id == 1
+    layer_slicer.wait_until_idle(timeout=DEFAULT_TIMEOUT_SECS)
 
 
 def _wait_until_running(future: Future):
