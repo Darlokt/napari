@@ -47,6 +47,20 @@ class ExperimentalSettings(EventedSettings):
         json_schema_extra={'requires_restart': False},
     )
 
+    async_slicing_workers: int = Field(
+        4,
+        ge=1,
+        title='Asynchronous slicing workers',
+        description=(
+            'Maximum simultaneous slice reads per viewer. Layers that update '
+            'together, such as all layers after a slider step, are read in '
+            'parallel and shown together once all are read. Each layer reads '
+            'one slice at a time. Slices of Dask data start only while '
+            "Dask's slicing threads have room for them. "
+            'Applies to newly opened viewers.'
+        ),
+    )
+
     rdp_epsilon: float = Field(
         0.5,
         title='Shapes polygon lasso and path RDP epsilon',

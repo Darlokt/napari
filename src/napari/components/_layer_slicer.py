@@ -6,12 +6,14 @@ See the NAP for more details: https://napari.org/dev/naps/4-async-slicing.html
 from __future__ import annotations
 
 import logging
+import time
 import weakref
+from collections import deque
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
-from threading import Condition
+from threading import Condition, current_thread, main_thread
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -21,12 +23,14 @@ from typing import (
 
 from napari.layers import Layer
 from napari.settings import get_settings
+from napari.utils._dask_utils import _slice_pool_size, _threads_per_slice
 from napari.utils.events.event import EmitterGroup, Event
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterable
 
     from napari.components import Dims
+    from napari.components._read_limit import _Read, _ReadLimit
 
 logger = logging.getLogger('napari.components._layer_slicer')
 
@@ -83,19 +87,35 @@ class _AsyncSliceable(Protocol):
 class _SliceTask:
     layer: weakref.ReferenceType[Layer]
     request: _SliceRequest
+    # Threads of Dask's shared slicing pool that the read can keep busy.
+    threads: int = 0
     future: Future[dict] = field(default_factory=Future)
     response: Any = None
     error: BaseException | None = None
 
 
 @dataclass(eq=False)
-class _Frame:
-    """Slice requests that are read together and shown in one ready event."""
+class _Group:
+    """Slice requests that are shown together in one ready event."""
 
-    tasks: dict[weakref.ReferenceType[Layer], _SliceTask] = field(
-        default_factory=dict
-    )
+    tasks: dict[weakref.ReferenceType[Layer], _SliceTask]
     unread: int = 0
+
+
+def _pool_threads(request: _SliceRequest) -> int:
+    """Threads of Dask's shared slicing pool that a request's read keeps busy.
+
+    A read keeps one thread busy per Dask chunk, up to the tasks Dask keeps
+    in flight for one computation. 0 for other data, 1 if counting fails.
+    """
+    chunk_count = getattr(request, 'chunk_count', None)
+    if chunk_count is None:
+        return 0
+    try:
+        chunks = max(0, chunk_count())
+    except Exception:  # noqa: BLE001 - the read itself reports errors
+        chunks = 1
+    return min(chunks, _threads_per_slice())
 
 
 class _LayerSlicer:
@@ -104,17 +124,24 @@ class _LayerSlicer:
     submit it (synchronously or asynchronously) to a thread pool, and emit the
     results when complete.
 
-    Requests are read in frames. While a frame is read, new requests collect
-    in the next frame, at most one per layer: a newer request for a layer
-    cancels its waiting one. Once every request of a frame has been read, its
-    responses are emitted in one ready event and the next frame starts. The
-    layers of a frame are therefore shown together, and each layer's slices
-    are read and emitted in request order.
+    Each submit makes a group of requests, one per layer, that are emitted
+    together in one ready event once all are read. A group starts once none of
+    its layers belongs to an earlier group that has not been emitted. Until
+    then it waits, and a newer submit that shares a layer with it merges into
+    it: the newer request of a layer replaces and cancels the waiting one.
+    Each layer is therefore read once at a time and its slices are emitted in
+    request order, layers that update together are shown together, and groups
+    of different layers don't wait for each other.
+
+    Reads of started groups run in parallel, at most ``async_slicing_workers``
+    at once, the slowest layers of a group first. A read of Dask data starts
+    only while the reads in flight leave threads of Dask's shared slicing pool
+    idle.
 
     Events
     ------
     ready
-        emitted after a frame is sliced with a dict value that maps from each
+        emitted after a group is sliced with a dict value that maps from each
         layer to its slice response. Note that this may be emitted on the main or
         a non-main thread. If usage of this event relies on something happening
         on the main thread, actions should be taken to ensure that the callback
@@ -124,16 +151,36 @@ class _LayerSlicer:
 
     def __init__(self) -> None:
         self.events = EmitterGroup(source=self, ready=Event)
-        self._executor: Executor = ThreadPoolExecutor(max_workers=1)
-        self._force_sync = not get_settings().experimental.async_
-        # Guards the frames and the unfinished tasks.
+        settings = get_settings().experimental
+        self._max_reads = settings.async_slicing_workers
+        self._executor: Executor = ThreadPoolExecutor(
+            max_workers=self._max_reads
+        )
+        self._force_sync = not settings.async_
+        # Guards everything below except _held and _holding.
         self._lock = Condition()
-        self._reading: _Frame | None = None
-        self._waiting = _Frame()
+        # Groups that have not started, oldest first. They share no layer.
+        self._waiting: list[_Group] = []
+        # The started group of each layer, until the group is emitted.
+        self._started: dict[weakref.ReferenceType[Layer], _Group] = {}
+        # Requests of started groups waiting for a read slot.
+        self._queued: deque[tuple[_Group, _SliceTask]] = deque()
+        self._reads = 0
+        # Threads of Dask's shared slicing pool that reads in flight keep busy.
+        self._pool_threads = 0
+        self._pool_size = _slice_pool_size()
+        # Duration of each layer's latest read, to read the slowest first.
+        self._read_times: weakref.WeakKeyDictionary[Layer, float] = (
+            weakref.WeakKeyDictionary()
+        )
         self._unfinished: set[Future[dict]] = set()
-        # Depth of frame() blocks on the main thread.
-        self._holding = 0
+        # Optional adaptive read limit (#9970), for comparison only.
+        self._read_limit: _ReadLimit | None = None
+        self._storage_reads = 0
         self._shutdown = False
+        # Requests submitted inside frame() blocks, on the main thread.
+        self._held: dict[weakref.ReferenceType[Layer], _SliceTask] = {}
+        self._holding = 0
 
     @contextmanager
     def force_sync(self) -> Generator[None, None, None]:
@@ -155,10 +202,11 @@ class _LayerSlicer:
 
     @contextmanager
     def frame(self) -> Generator[None, None, None]:
-        """Context manager to read the requests submitted inside as one frame.
+        """Context manager to show the requests submitted inside together.
 
-        This should only be used from the main thread, for example around
-        the reloads of all layers after a camera change.
+        The requests form one group, as if one submit had made them. This
+        should only be used from the main thread, for example around the
+        reloads of all layers after a camera change.
         """
         self._holding += 1
         try:
@@ -166,8 +214,13 @@ class _LayerSlicer:
         finally:
             self._holding -= 1
             if not self._holding:
-                with self._lock:
-                    self._start_next_frame()
+                self._queue_held()
+
+    def _queue_held(self) -> None:
+        """Queue the requests held by frame() blocks as one group."""
+        if self._held:
+            held, self._held = self._held, {}
+            self._queue(held)
 
     def wait_until_idle(self, timeout: float | None = None) -> None:
         """Wait for all slicing tasks to complete before returning.
@@ -183,6 +236,9 @@ class _LayerSlicer:
         TimeoutError: when the timeout limit has been exceeded and the task is
             not yet complete
         """
+        # Requests held by a frame() block on this thread would never start.
+        if self._holding and current_thread() is main_thread():
+            self._queue_held()
         with self._lock:
             if not self._lock.wait_for(
                 lambda: not self._unfinished, timeout=timeout
@@ -200,9 +256,9 @@ class _LayerSlicer:
     ) -> list[Future[dict]]:
         """Slices the given layers with the given dims.
 
-        The requests join the next frame, which starts once the frame being
-        read, if any, has been emitted. A request replaces and cancels its
-        layer's waiting request.
+        The requests form a group, which is emitted in one ready event once
+        all of them are read. Inside a ``frame()`` block, the group also
+        holds the requests of the other submits in the block.
 
         This should only be called from the main thread.
 
@@ -221,7 +277,7 @@ class _LayerSlicer:
         list of futures
             One future per layer sliced asynchronously, with a result that maps
             from the layer to its slice response. A future completes once its
-            frame has been emitted. Empty if no layer is sliced asynchronously.
+            group has been emitted. Empty if no layer is sliced asynchronously.
         """
         logger.debug(
             '_LayerSlicer.submit: layers=%s, dims=%s, force=%s',
@@ -263,13 +319,27 @@ class _LayerSlicer:
                 # A loaded-state observer can submit again before we queue
                 # this request. Keep the newer request in that case.
                 if state._last_slice_id == request.id:
-                    tasks[weak_layer] = _SliceTask(weak_layer, request)
+                    tasks[weak_layer] = _SliceTask(
+                        weak_layer, request, _pool_threads(request)
+                    )
             else:
                 logger.debug('Sync slicing for %s', layer)
                 sync_layers.append(layer)
 
         if tasks:
-            self._queue(list(tasks.values()))
+            with self._lock:
+                self._unfinished.update(task.future for task in tasks.values())
+            for task in tasks.values():
+                task.future.add_done_callback(
+                    partial(self._on_slice_done, task)
+                )
+            if self._holding:
+                for weak_layer, task in tasks.items():
+                    if (old := self._held.pop(weak_layer, None)) is not None:
+                        old.future.cancel()
+                    self._held[weak_layer] = task
+            else:
+                self._queue(tasks)
 
         # Synchronous slicing can run concurrently with the async tasks.
         for layer in sync_layers:
@@ -280,33 +350,97 @@ class _LayerSlicer:
 
         return [task.future for task in tasks.values()]
 
-    def _queue(self, tasks: list[_SliceTask]) -> None:
+    def _queue(
+        self, tasks: dict[weakref.ReferenceType[Layer], _SliceTask]
+    ) -> None:
+        """Add a group, merged with the waiting groups that share a layer."""
+        group = _Group(dict(tasks))
         replaced = []
         with self._lock:
-            for task in tasks:
-                if (old := self._waiting.tasks.get(task.layer)) is not None:
-                    replaced.append(old)
-                self._waiting.tasks[task.layer] = task
-                self._unfinished.add(task.future)
-            if not self._holding:
-                self._start_next_frame()
-        for task in tasks:
-            task.future.add_done_callback(partial(self._on_slice_done, task))
-        for old in replaced:
-            logger.debug('Cancelling request %s', old.request.id)
-            old.future.cancel()
+            waiting: list[_Group] = []
+            position = None
+            for other in self._waiting:
+                if other.tasks.keys().isdisjoint(tasks):
+                    waiting.append(other)
+                    continue
+                # The merged group keeps the place of the oldest it merges.
+                if position is None:
+                    position = len(waiting)
+                for weak_layer, task in other.tasks.items():
+                    if weak_layer in tasks:
+                        replaced.append(task)
+                    else:
+                        group.tasks[weak_layer] = task
+            waiting.insert(
+                len(waiting) if position is None else position, group
+            )
+            self._waiting = waiting
+            self._start_groups()
+        for task in replaced:
+            logger.debug('Cancelling request %s', task.request.id)
+            task.future.cancel()
 
-    def _start_next_frame(self) -> None:
-        """Start the waiting frame unless a frame is read. Hold the lock."""
-        if self._reading is not None or self._shutdown:
+    def _start_groups(self) -> None:
+        """Start the waiting groups whose layers are free. Hold the lock."""
+        if self._shutdown:
             return
-        frame, self._waiting = self._waiting, _Frame()
-        if not frame.tasks:
-            return
-        frame.unread = len(frame.tasks)
-        self._reading = frame
-        for task in frame.tasks.values():
-            self._executor.submit(self._read, frame, task)
+        waiting = []
+        for group in self._waiting:
+            if any(weak_layer in self._started for weak_layer in group.tasks):
+                waiting.append(group)
+                continue
+            group.unread = len(group.tasks)
+            # A group lands with its slowest read, which should start first
+            # when the group has more layers than read slots.
+            for task in sorted(
+                group.tasks.values(), key=self._read_time, reverse=True
+            ):
+                self._started[task.layer] = group
+                self._queued.append((group, task))
+        self._waiting = waiting
+        self._dispatch()
+
+    def _read_time(self, task: _SliceTask) -> float:
+        layer = task.layer()
+        return 0.0 if layer is None else self._read_times.get(layer, 0.0)
+
+    def _dispatch(self) -> None:
+        """Start queued reads while slots and Dask's pool allow. Hold the lock."""
+        limit = (
+            self._max_reads
+            if self._read_limit is None
+            else self._read_limit.limit
+        )
+        index = 0
+        while (
+            index < len(self._queued)
+            and self._reads < limit
+            and not self._shutdown
+        ):
+            group, task = self._queued[index]
+            # Dask tasks beyond the pool's idle threads would queue behind
+            # the reads in flight. Reads of other data don't use the pool.
+            if task.threads and self._pool_threads >= self._pool_size:
+                index += 1
+                continue
+            del self._queued[index]
+            self._reads += 1
+            self._pool_threads += task.threads
+            self._executor.submit(
+                self._read, group, task, self._start_measuring(task)
+            )
+
+    def _start_measuring(self, task: _SliceTask) -> _Read | None:
+        """Tell the adaptive read limit, if any, that a read starts."""
+        from napari.components._read_limit import _reads_storage
+
+        if self._read_limit is None or not _reads_storage(task.request):
+            return None
+        self._storage_reads += 1
+        waiting = sum(
+            1 for _, other in self._queued if _reads_storage(other.request)
+        )
+        return self._read_limit.start(self._storage_reads + waiting)
 
     def shutdown(self) -> None:
         """Shuts this down, preventing any new slice tasks from being submitted.
@@ -320,46 +454,72 @@ class _LayerSlicer:
             if self._shutdown:
                 return
             self._shutdown = True
-            queued = list(self._waiting.tasks.values())
-            if self._reading is not None:
-                queued.extend(self._reading.tasks.values())
-        for task in queued:
+            cancelled = [
+                task
+                for group in self._waiting
+                for task in group.tasks.values()
+            ]
+            self._waiting = []
+            queued = list(self._queued)
+            self._queued.clear()
+        held, self._held = list(self._held.values()), {}
+        for task in [*cancelled, *held, *(task for _, task in queued)]:
             task.future.cancel()
-        # Reads of cancelled tasks return at once, finishing their frame.
+        # Unread requests of started groups count as read, so that their
+        # groups finish with their reads in flight.
+        for group, _ in queued:
+            with self._lock:
+                group.unread -= 1
+                if group.unread:
+                    continue
+            self._emit(group)
         self._executor.shutdown(wait=True)
         self.events.disconnect()
         self.events.ready.disconnect()
 
-    def _read(self, frame: _Frame, task: _SliceTask) -> None:
-        """Slice one layer of a frame. Runs on a worker thread."""
+    def _read(
+        self, group: _Group, task: _SliceTask, measured: _Read | None
+    ) -> None:
+        """Read one request of a started group. Runs on a worker thread."""
+        duration = None
         if task.future.set_running_or_notify_cancel():
+            start = time.perf_counter()
             try:
                 if task.layer() is not None:
                     task.response = task.request()
             except BaseException as exc:  # noqa: BLE001 - delivered via the future
                 task.error = exc
+            duration = time.perf_counter() - start
         with self._lock:
-            frame.unread -= 1
-            if frame.unread:
+            self._reads -= 1
+            self._pool_threads -= task.threads
+            if measured is not None and self._read_limit is not None:
+                self._storage_reads -= 1
+                self._read_limit.finish(measured)
+            if duration is not None and (layer := task.layer()) is not None:
+                self._read_times[layer] = duration
+            self._dispatch()
+            group.unread -= 1
+            if group.unread:
                 return
-        self._finish_frame(frame)
+        self._emit(group)
 
-    def _finish_frame(self, frame: _Frame) -> None:
-        """Emit a frame's responses, then start the next frame."""
+    def _emit(self, group: _Group) -> None:
+        """Emit a group's responses, complete its futures, free its layers."""
         responses = {
             task.layer: task.response
-            for task in frame.tasks.values()
+            for task in group.tasks.values()
             if task.error is None and task.response is not None
         }
-        # No other frame starts before this one is emitted, so frames arrive
-        # in order.
+        # A layer's next group starts only after this one is emitted, so
+        # each layer's slices arrive in order.
         error = None
         if responses and not self._shutdown:
             try:
                 self.events.ready(value=responses)
             except BaseException as exc:  # noqa: BLE001 - delivered via the futures
                 error = exc
-        for task in frame.tasks.values():
+        for task in group.tasks.values():
             if not task.future.running():
                 continue  # cancelled before its read started
             if (exc := task.error or error) is not None:
@@ -369,8 +529,9 @@ class _LayerSlicer:
             else:
                 task.future.set_result({})
         with self._lock:
-            self._reading = None
-            self._start_next_frame()
+            for weak_layer in group.tasks:
+                del self._started[weak_layer]
+            self._start_groups()
 
     def _on_slice_done(self, task: _SliceTask, future: Future[dict]) -> None:
         """Called when a task's future is done, on the main or a worker thread."""

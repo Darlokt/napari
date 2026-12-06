@@ -1,15 +1,17 @@
 import time
-from concurrent.futures import Future, wait
-from dataclasses import dataclass
-from threading import RLock, current_thread, main_thread
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from contextlib import ExitStack
+from dataclasses import dataclass, field
+from threading import Event, RLock, current_thread, main_thread
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
 
 from napari._tests.utils import DEFAULT_TIMEOUT_SECS, LockableData
-from napari.components import Dims
-from napari.components._layer_slicer import _LayerSlicer
+from napari.components import Dims, _layer_slicer
+from napari.components._layer_slicer import _LayerSlicer, _pool_threads
 from napari.layers import Image, Labels, Points
 from napari.utils.notifications import notification_manager
 
@@ -197,13 +199,13 @@ def test_submit_multiple_calls_cancels_pending(layer_slicer):
 
 def test_submit_cancels_pending_tasks_of_each_layer(layer_slicer):
     dims = Dims()
-    blocker = FakeAsyncLayer()
     layer1 = FakeAsyncLayer()
     layer2 = FakeAsyncLayer()
 
-    with blocker.lock:
-        [blocked] = layer_slicer.submit(layers=[blocker], dims=dims)
-        _wait_until_running(blocked)
+    with layer1.lock, layer2.lock:
+        reading, _ = layer_slicer.submit(layers=[layer1, layer2], dims=dims)
+        _wait_until_running(reading)
+        # Each layer is being read, so its next request waits.
         [pending1] = layer_slicer.submit(layers=[layer1], dims=dims)
         [pending2] = layer_slicer.submit(layers=[layer2], dims=dims)
         layer_slicer.submit(layers=[layer1, layer2], dims=dims)
@@ -214,13 +216,14 @@ def test_submit_cancels_pending_tasks_of_each_layer(layer_slicer):
 
 def test_submit_one_layer_cancels_only_its_pending_task(layer_slicer):
     dims = Dims()
-    blocker = FakeAsyncLayer()
     layer1 = FakeAsyncLayer()
     layer2 = FakeAsyncLayer()
 
-    with blocker.lock:
-        [blocked] = layer_slicer.submit(layers=[blocker], dims=dims)
-        _wait_until_running(blocked)
+    with layer1.lock:
+        [reading] = layer_slicer.submit(layers=[layer1], dims=dims)
+        _wait_until_running(reading)
+        # The group waits for layer1. A newer request of layer1 replaces
+        # its request in the group and keeps layer2's.
         pending1, pending2 = layer_slicer.submit(
             layers=[layer1, layer2], dims=dims
         )
@@ -553,13 +556,22 @@ def test_frame_block_reads_separate_submits_together(layer_slicer):
 
     with layer_slicer.frame():
         [future1] = layer_slicer.submit(layers=[layer1], dims=Dims())
-        [future2] = layer_slicer.submit(layers=[layer2], dims=Dims())
+        layer_slicer.submit(layers=[layer2], dims=Dims())
         time.sleep(0.05)
         assert not future1.running()
         assert not future1.done()
 
     layer_slicer.wait_until_idle(timeout=DEFAULT_TIMEOUT_SECS)
     assert frames == [{layer1: 1, layer2: 1}]
+
+
+def test_wait_until_idle_in_frame_block_starts_held_requests(layer_slicer):
+    layer = FakeAsyncLayer()
+
+    with layer_slicer.frame():
+        [future] = layer_slicer.submit(layers=[layer], dims=Dims())
+        layer_slicer.wait_until_idle(timeout=DEFAULT_TIMEOUT_SECS)
+        assert _wait_for_response(future)[layer].id == 1
 
 
 def test_shutdown_cancels_waiting_frame(single_threaded_executor):
@@ -580,6 +592,159 @@ def test_shutdown_cancels_waiting_frame(single_threaded_executor):
     assert waiting.cancelled()
     assert _wait_for_response(reading)[layer].id == 1
     layer_slicer.wait_until_idle(timeout=DEFAULT_TIMEOUT_SECS)
+
+
+def test_groups_of_different_layers_do_not_wait_for_each_other(
+    layer_slicer,
+):
+    slow = FakeAsyncLayer()
+    fast = FakeAsyncLayer()
+    frames = _record_ready(layer_slicer)
+
+    with slow.lock:
+        [slow_read] = layer_slicer.submit(layers=[slow], dims=Dims())
+        _wait_until_running(slow_read)
+        [fast_read] = layer_slicer.submit(layers=[fast], dims=Dims())
+        assert _wait_for_response(fast_read)[fast].id == 1
+        assert frames == [{fast: 1}]
+
+    assert _wait_for_response(slow_read)[slow].id == 1
+    assert frames == [{fast: 1}, {slow: 1}]
+
+
+def test_group_waits_for_the_groups_of_its_layers(layer_slicer):
+    layer1 = FakeAsyncLayer()
+    layer2 = FakeAsyncLayer()
+    frames = _record_ready(layer_slicer)
+
+    with layer1.lock:
+        [first] = layer_slicer.submit(layers=[layer1], dims=Dims())
+        _wait_until_running(first)
+        # layer2 is free but waits with layer1, so both show the same step.
+        _, second2 = layer_slicer.submit(layers=[layer1, layer2], dims=Dims())
+        time.sleep(0.05)
+        assert not second2.running()
+
+    layer_slicer.wait_until_idle(timeout=DEFAULT_TIMEOUT_SECS)
+    assert frames == [{layer1: 1}, {layer1: 2, layer2: 1}]
+
+
+@dataclass(frozen=True)
+class ChunkedSliceRequest(FakeSliceRequest):
+    """A request that reads ``chunks`` Dask chunks and records its start."""
+
+    chunks: int = 0
+    started: Event = field(default_factory=Event)
+
+    def chunk_count(self) -> int:
+        return self.chunks
+
+    def __call__(self) -> FakeSliceResponse:
+        self.started.set()
+        return super().__call__()
+
+
+def _chunked_layer(chunks: int) -> FakeAsyncLayer:
+    layer = FakeAsyncLayer()
+    layer.started = Event()
+
+    def make_slice_request(dims):
+        layer._slice_request_count += 1
+        return ChunkedSliceRequest(
+            layer._slice_request_count, layer.lock, chunks, layer.started
+        )
+
+    layer._make_slice_request = make_slice_request
+    return layer
+
+
+@pytest.fixture
+def small_pool(layer_slicer, monkeypatch):
+    """A shared Dask pool of 8 threads, 4 per read, and 4 read slots."""
+    monkeypatch.setattr(_layer_slicer, '_threads_per_slice', lambda: 4)
+    monkeypatch.setattr(layer_slicer, '_pool_size', 8)
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        monkeypatch.setattr(layer_slicer, '_executor', executor)
+        monkeypatch.setattr(layer_slicer, '_max_reads', 4)
+        yield layer_slicer
+
+
+def test_dask_reads_start_while_the_pool_has_idle_threads(small_pool):
+    """Each read of many chunks keeps 4 of the 8 threads busy, so two run
+    together and the third waits instead of queueing in the pool. A read of
+    other data doesn't use the pool and passes."""
+    heavy = [_chunked_layer(100) for _ in range(3)]
+    other = _chunked_layer(0)
+    layers = [*heavy, other]
+    with ExitStack() as stack:
+        for layer in layers:
+            stack.enter_context(layer.lock)
+        futures = small_pool.submit(layers=layers, dims=Dims())
+        for layer in [heavy[0], heavy[1], other]:
+            assert layer.started.wait(DEFAULT_TIMEOUT_SECS)
+        assert not heavy[2].started.wait(0.1)
+    for layer, future in zip(layers, futures, strict=True):
+        assert _wait_for_response(future)[layer].id == 1
+
+
+def test_dask_reads_of_few_chunks_fill_the_pool(small_pool):
+    """Reads of 3 chunks keep 3 threads busy: the third starts with 2 of 8
+    threads idle, the fourth waits."""
+    layers = [_chunked_layer(3) for _ in range(4)]
+    with ExitStack() as stack:
+        for layer in layers:
+            stack.enter_context(layer.lock)
+        small_pool.submit(layers=layers, dims=Dims())
+        for layer in layers[:3]:
+            assert layer.started.wait(DEFAULT_TIMEOUT_SECS)
+        assert not layers[3].started.wait(0.1)
+    small_pool.wait_until_idle(timeout=DEFAULT_TIMEOUT_SECS)
+
+
+@pytest.mark.parametrize(
+    ('request_', 'expected'),
+    [
+        (object(), 0),
+        (SimpleNamespace(chunk_count=lambda: 0), 0),
+        (SimpleNamespace(chunk_count=lambda: 3), 3),
+        (SimpleNamespace(chunk_count=lambda: 10_000), 4),
+        (SimpleNamespace(chunk_count=lambda: 1 / 0), 1),
+    ],
+    ids=['no count', 'zero', 'few', 'many', 'error'],
+)
+def test_pool_threads_of_request(request_, expected, monkeypatch):
+    """A read keeps a pool thread busy per chunk, up to the tasks Dask keeps
+    in flight for one computation. One whose count fails waits for the pool
+    like a read of one chunk."""
+    monkeypatch.setattr(_layer_slicer, '_threads_per_slice', lambda: 4)
+    assert _pool_threads(request_) == expected
+
+
+def test_group_reads_its_slowest_layer_first(layer_slicer, monkeypatch):
+    layers = [FakeAsyncLayer() for _ in range(3)]
+    order = []
+
+    class RecordingLock:
+        def __init__(self, index: int) -> None:
+            self.index = index
+
+        def __enter__(self) -> None:
+            order.append(self.index)
+
+        def __exit__(self, *args) -> None:
+            return None
+
+    for index, layer in enumerate(layers):
+        layer.lock = RecordingLock(index)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        monkeypatch.setattr(layer_slicer, '_executor', executor)
+        monkeypatch.setattr(layer_slicer, '_max_reads', 1)
+        layer_slicer._read_times.update(
+            {layers[0]: 0.01, layers[1]: 0.3, layers[2]: 0.1}
+        )
+        layer_slicer.submit(layers=layers, dims=Dims())
+        layer_slicer.wait_until_idle(timeout=DEFAULT_TIMEOUT_SECS)
+    assert order == [1, 2, 0]
 
 
 def _wait_until_running(future: Future):

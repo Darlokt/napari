@@ -623,11 +623,9 @@ def test_frame_layers_presented_together(make_napari_viewer, qtbot):
     dims = viewer.dims.model_copy(update={'point': (2, 0, 0)})
 
     with slow_data.lock:
-        [fast_future, _] = viewer._layer_slicer.submit(
-            layers=[fast, slow], dims=dims
-        )
+        viewer._layer_slicer.submit(layers=[fast, slow], dims=dims)
         # The fast layer has been read but waits for its frame.
-        qtbot.waitUntil(lambda: viewer._layer_slicer._reading.unread == 1)
+        qtbot.waitUntil(lambda: viewer._layer_slicer._reads == 1)
         QCoreApplication.processEvents()
         assert not presented
         assert not fast.loaded
