@@ -4,9 +4,11 @@ import atexit
 import collections.abc
 import contextlib
 import os
+from bisect import bisect_right
 from collections.abc import Callable, Generator, Hashable
 from concurrent.futures import ThreadPoolExecutor
-from functools import partial
+from functools import lru_cache, partial
+from itertools import accumulate
 from threading import Lock
 from typing import Any
 
@@ -119,8 +121,18 @@ def _slice_scheduler() -> Callable:
     return partial(get_async, _SLICE_POOL.submit, _threads_per_slice())
 
 
+@lru_cache(maxsize=256)
+def _chunk_edges(sizes: tuple[int, ...]) -> list[int]:
+    """Offsets where the chunks of one axis start, and the axis length."""
+    return [0, *accumulate(sizes)]
+
+
 def _dask_chunk_count(data: Any, index: tuple) -> int:
-    """Number of Dask chunks that ``data[index]`` reads, or 0 for other data."""
+    """Number of Dask chunks that ``data[index]`` reads, or 0 for other data.
+
+    It runs on the main thread for every slice request, so it avoids NumPy
+    calls, which cost far more than the counting itself on small inputs.
+    """
     chunks = getattr(data, 'chunks', None)
     if (
         not dask.is_dask_collection(data)
@@ -133,13 +145,11 @@ def _dask_chunk_count(data: Any, index: tuple) -> int:
         key = index[dim] if dim < len(index) else slice(None)
         if not isinstance(key, slice):
             continue  # an integer reads one chunk along this axis
-        edges = np.cumsum((0, *sizes))
-        start, stop, _ = key.indices(int(edges[-1]))
+        edges = _chunk_edges(sizes)
+        start, stop, _ = key.indices(edges[-1])
         if stop <= start:
             return 0
-        first = np.searchsorted(edges, start, side='right') - 1
-        last = np.searchsorted(edges, stop - 1, side='right') - 1
-        count *= int(last - first + 1)
+        count *= bisect_right(edges, stop - 1) - bisect_right(edges, start) + 1
     return count
 
 
