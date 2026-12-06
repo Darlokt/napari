@@ -768,6 +768,125 @@ def test_group_reads_its_slowest_layer_first(layer_slicer, monkeypatch):
     assert order == [1, 2, 0]
 
 
+class ObservedLayer(FakeAsyncLayer):
+    """A fake layer that calls an observer when it starts loading."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.on_unloaded = None
+
+    def _set_unloaded_slice_id(self, slice_id: int) -> None:
+        was_loaded = self.loaded
+        super()._set_unloaded_slice_id(slice_id)
+        if was_loaded and self.on_unloaded is not None:
+            callback, self.on_unloaded = self.on_unloaded, None
+            callback()
+
+
+def test_loaded_observer_submit_keeps_newer_requests(layer_slicer):
+    """An observer of a later layer submits again for both layers. The
+    newer requests are kept for every layer, not only for the observed one."""
+    layer1 = ObservedLayer()
+    layer2 = ObservedLayer()
+    frames = _record_ready(layer_slicer)
+    layer2.on_unloaded = lambda: layer_slicer.submit(
+        layers=[layer1, layer2], dims=Dims()
+    )
+
+    with layer1.lock:
+        layer_slicer.submit(layers=[layer1, layer2], dims=Dims())
+
+    layer_slicer.wait_until_idle(timeout=DEFAULT_TIMEOUT_SECS)
+    assert frames == [{layer1: 2, layer2: 2}]
+
+
+def test_loaded_observer_submit_into_waiting_group(layer_slicer):
+    layer1 = ObservedLayer()
+    layer2 = ObservedLayer()
+    frames = _record_ready(layer_slicer)
+
+    with layer1.lock:
+        [reading] = layer_slicer.submit(layers=[layer1], dims=Dims())
+        _wait_until_running(reading)
+        layer1.loaded = True  # arm layer1's observer path once more
+        layer2.on_unloaded = lambda: layer_slicer.submit(
+            layers=[layer1, layer2], dims=Dims()
+        )
+        layer_slicer.submit(layers=[layer1, layer2], dims=Dims())
+
+    layer_slicer.wait_until_idle(timeout=DEFAULT_TIMEOUT_SECS)
+    assert frames == [{layer1: 1}, {layer1: 3, layer2: 2}]
+
+
+def test_loaded_observer_submit_in_frame_block(layer_slicer):
+    layer1 = ObservedLayer()
+    layer2 = ObservedLayer()
+    frames = _record_ready(layer_slicer)
+    layer2.on_unloaded = lambda: layer_slicer.submit(
+        layers=[layer1, layer2], dims=Dims()
+    )
+
+    with layer_slicer.frame():
+        layer_slicer.submit(layers=[layer1, layer2], dims=Dims())
+
+    layer_slicer.wait_until_idle(timeout=DEFAULT_TIMEOUT_SECS)
+    assert frames == [{layer1: 2, layer2: 2}]
+
+
+def test_cancelled_held_request_callback_can_submit(layer_slicer):
+    """A done callback that submits when its held request is replaced finds
+    the replacement already held, so nothing is left unqueued."""
+    layer = FakeAsyncLayer()
+    with layer_slicer.frame():
+        [first] = layer_slicer.submit(layers=[layer], dims=Dims())
+        first.add_done_callback(
+            lambda future: (
+                future.cancelled()
+                and layer_slicer.submit(layers=[layer], dims=Dims())
+            )
+        )
+        layer_slicer.submit(layers=[layer], dims=Dims())
+
+    layer_slicer.wait_until_idle(timeout=DEFAULT_TIMEOUT_SECS)
+
+
+def test_adaptive_limit_applies_to_reads_of_the_same_dispatch(
+    layer_slicer, monkeypatch
+):
+    class LoweringLimit:
+        """A read limit that drops to 1 once a read starts."""
+
+        limit = 4
+
+        def start(self, layers: int) -> object:
+            self.limit = 1
+            return object()
+
+        def finish(self, read: object) -> None:
+            pass
+
+    @dataclass(frozen=True)
+    class StorageRequest(FakeSliceRequest):
+        def reads_storage(self) -> bool:
+            return True
+
+    layers = [FakeAsyncLayer() for _ in range(4)]
+    for layer in layers:
+        layer._make_slice_request = lambda dims, layer=layer: StorageRequest(
+            1, layer.lock
+        )
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        monkeypatch.setattr(layer_slicer, '_executor', executor)
+        monkeypatch.setattr(layer_slicer, '_max_reads', 4)
+        monkeypatch.setattr(layer_slicer, '_read_limit', LoweringLimit())
+        with ExitStack() as stack:
+            for layer in layers:
+                stack.enter_context(layer.lock)
+            layer_slicer.submit(layers=layers, dims=Dims())
+            assert layer_slicer._reads == 1
+        layer_slicer.wait_until_idle(timeout=DEFAULT_TIMEOUT_SECS)
+
+
 def _wait_until_running(future: Future):
     """Waits until the given future is running using a default finite timeout."""
     sleep_secs = 0.01

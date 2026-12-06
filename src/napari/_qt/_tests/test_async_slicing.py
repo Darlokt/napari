@@ -334,8 +334,7 @@ def test_async_slice_read_step_shown_before_newer_step(
         viewer.dims.current_step = (1, 0, 0)
         qtbot.waitUntil(
             lambda: any(
-                task.running()
-                for task in viewer._layer_slicer._unfinished
+                task.running() for task in viewer._layer_slicer._unfinished
             )
         )
         viewer.dims.current_step = (2, 0, 0)
@@ -634,6 +633,80 @@ def test_frame_layers_presented_together(make_napari_viewer, qtbot):
     assert presented == ['fast', 'slow']
     assert fast.loaded
     assert slow.loaded
+
+
+def _record_presented(layer: Layer) -> list[int]:
+    """Request ids of the slices presented for a layer, in order."""
+    presented: list[int] = []
+    layer.events.set_data.connect(
+        lambda: presented.append(layer._slicing_state._slice.request_id)
+    )
+    return presented
+
+
+@pytest.mark.usefixtures('_enable_async')
+def test_event_loop_spin_in_handler_keeps_newer_slice(
+    make_napari_viewer, qtbot
+):
+    """A set_data handler that processes events presents the next group in
+    the middle of this one. The rest of this group must not replace it."""
+    viewer = make_napari_viewer()
+    slicer = viewer._layer_slicer
+    volume = np.arange(60, dtype=np.float32).reshape(3, 4, 5)
+    first = viewer.add_image(volume + 100, contrast_limits=(100, 160))
+    second = viewer.add_image(volume, contrast_limits=(0, 60))
+    with slicer.force_sync():
+        viewer.dims.set_current_step(0, 0)
+    spin = [True]
+
+    def on_set_data():
+        if spin:
+            spin.clear()
+            QCoreApplication.processEvents()
+
+    first.events.set_data.connect(on_set_data)
+    presented_first = _record_presented(first)
+    presented = _record_presented(second)
+    viewer.dims.set_current_step(0, 1)
+    viewer.dims.set_current_step(0, 2)
+    # Both groups are emitted, so both ready signals are queued.
+    slicer.wait_until_idle(timeout=5)
+    qtbot.waitUntil(lambda: first.loaded and second.loaded)
+    assert len(presented_first) == 2  # the second group came in nested
+    assert presented == sorted(presented)
+    np.testing.assert_array_equal(second._slice.image.raw, volume[2])
+
+
+@pytest.mark.usefixtures('_enable_async')
+def test_loaded_observer_refresh_keeps_newer_slice(make_napari_viewer, qtbot):
+    """An observer of a later layer refreshes an earlier one in the same
+    submit. The earlier layer's older request is never presented after it."""
+    viewer = make_napari_viewer()
+    slicer = viewer._layer_slicer
+    volume = np.arange(60, dtype=np.float32).reshape(3, 4, 5)
+    earlier = viewer.add_image(volume, contrast_limits=(0, 60))
+    later = viewer.add_image(volume + 100, contrast_limits=(100, 160))
+    with slicer.force_sync():
+        viewer.dims.set_current_step(0, 0)
+        viewer.dims.thickness = (3, 1, 1)
+    armed = [True]
+
+    def on_loaded():
+        if armed and not later.loaded:
+            armed.clear()
+            earlier.projection_mode = 'max'
+
+    later.events.loaded.connect(on_loaded)
+    presented = _record_presented(earlier)
+    viewer.dims.set_current_step(0, 1)
+    slicer.wait_until_idle(timeout=5)
+    qtbot.waitUntil(lambda: earlier.loaded and later.loaded)
+    for _ in range(3):
+        QCoreApplication.processEvents()
+    assert presented == sorted(presented)
+    np.testing.assert_array_equal(
+        earlier._slice.image.raw, volume[:2].max(axis=0)
+    )
 
 
 def test_callback_emitting_signal_of_deleted_qobject_is_disconnected(qapp):

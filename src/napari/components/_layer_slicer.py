@@ -317,16 +317,22 @@ class _LayerSlicer:
                 logger.debug('Making async slice request for %s', layer)
                 request = state._make_slice_request(dims)
                 state._set_unloaded_slice_id(request.id)
-                # A loaded-state observer can submit again before we queue
-                # this request. Keep the newer request in that case.
-                if state._last_slice_id == request.id:
-                    tasks[weak_layer] = _SliceTask(
-                        weak_layer, request, _pool_threads(request)
-                    )
+                tasks[weak_layer] = _SliceTask(
+                    weak_layer, request, _pool_threads(request)
+                )
             else:
                 logger.debug('Sync slicing for %s', layer)
                 sync_layers.append(layer)
 
+        # A loaded-state observer of any of these layers can submit again
+        # before we queue. Keep only requests that are still their layer's
+        # latest, so that a newer request is never replaced by an older one.
+        tasks = {
+            weak_layer: task
+            for weak_layer, task in tasks.items()
+            if (layer := weak_layer()) is not None
+            and layer._slicing_state._last_slice_id == task.request.id
+        }
         if tasks:
             with self._lock:
                 self._unfinished.update(task.future for task in tasks.values())
@@ -335,10 +341,14 @@ class _LayerSlicer:
                     partial(self._on_slice_done, task)
                 )
             if self._holding:
-                for weak_layer, task in tasks.items():
-                    if (old := self._held.pop(weak_layer, None)) is not None:
-                        old.future.cancel()
-                    self._held[weak_layer] = task
+                replaced = [
+                    old
+                    for weak_layer in tasks
+                    if (old := self._held.get(weak_layer)) is not None
+                ]
+                self._held.update(tasks)
+                for old in replaced:
+                    old.future.cancel()
             else:
                 self._queue(tasks)
 
@@ -408,13 +418,8 @@ class _LayerSlicer:
         A waiting group starts only once a read slot would otherwise stay
         idle, so until then it takes newer requests of its layers.
         """
-        limit = (
-            self._max_reads
-            if self._read_limit is None
-            else self._read_limit.limit
-        )
         index = 0
-        while self._reads < limit and not self._shutdown:
+        while self._reads < self._limit() and not self._shutdown:
             if index == len(self._queued):
                 if self._start_group():
                     continue
@@ -431,6 +436,12 @@ class _LayerSlicer:
             self._executor.submit(
                 self._read, group, task, self._start_measuring(task)
             )
+
+    def _limit(self) -> int:
+        """Reads that may run at once. The adaptive limit moves as reads start."""
+        if self._read_limit is None:
+            return self._max_reads
+        return self._read_limit.limit
 
     def _start_measuring(self, task: _SliceTask) -> _Read | None:
         """Tell the adaptive read limit, if any, that a read starts."""

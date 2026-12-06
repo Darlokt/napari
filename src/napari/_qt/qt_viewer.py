@@ -228,6 +228,10 @@ class QtViewer(QSplitter):
         self.setOrientation(Qt.Orientation.Vertical)
         self.addWidget(main_widget)
 
+        # Newest async slice presented per layer in this view.
+        self._presented_slice_ids: weakref.WeakKeyDictionary[Layer, int] = (
+            weakref.WeakKeyDictionary()
+        )
         self._slice_ready.connect(self._on_slice_ready)
         self.viewer._layer_slicer.events.ready.connect(self._emit_slice_ready)
 
@@ -640,13 +644,19 @@ class QtViewer(QSplitter):
             if layer is None:
                 continue
             state = layer._slicing_state
-            if layer not in self.layer_to_visual or state._is_for_outdated_data(
-                response.request_id
+            if (
+                layer not in self.layer_to_visual
+                or state._is_for_outdated_data(response.request_id)
+                # A handler below that spins the event loop can present the
+                # next group of this layer before we get to it.
+                or response.request_id
+                <= self._presented_slice_ids.get(layer, -1)
             ):
                 # A hidden or removed layer may have no replacement request.
                 # Finish its loading state without installing the view.
                 state._update_loaded_slice_id(response.request_id)
                 continue
+            self._presented_slice_ids[layer] = response.request_id
             # Update the layer slice state to temporarily support behavior
             # that depends on it.
             state._update_slice_response(response)  # pyrefly: ignore [missing-attribute]
