@@ -133,8 +133,9 @@ class _LayerSlicer:
     request order, layers that update together are shown together, and groups
     of different layers don't wait for each other.
 
-    Reads of started groups run in parallel, at most ``async_slicing_workers``
-    at once, the slowest layers of a group first. A read of Dask data starts
+    Reads run in parallel, at most ``async_slicing_workers`` at once, the
+    slowest layers of a group first. A group starts only once a read slot
+    would otherwise stay idle, so that it reads its layers' latest requests. A read of Dask data starts
     only while the reads in flight leave threads of Dask's shared slicing pool
     idle.
 
@@ -375,20 +376,17 @@ class _LayerSlicer:
                 len(waiting) if position is None else position, group
             )
             self._waiting = waiting
-            self._start_groups()
+            self._dispatch()
         for task in replaced:
             logger.debug('Cancelling request %s', task.request.id)
             task.future.cancel()
 
-    def _start_groups(self) -> None:
-        """Start the waiting groups whose layers are free. Hold the lock."""
-        if self._shutdown:
-            return
-        waiting = []
-        for group in self._waiting:
+    def _start_group(self) -> bool:
+        """Start the oldest waiting group whose layers are free. Hold the lock."""
+        for index, group in enumerate(self._waiting):
             if any(weak_layer in self._started for weak_layer in group.tasks):
-                waiting.append(group)
                 continue
+            del self._waiting[index]
             group.unread = len(group.tasks)
             # A group lands with its slowest read, which should start first
             # when the group has more layers than read slots.
@@ -397,26 +395,30 @@ class _LayerSlicer:
             ):
                 self._started[task.layer] = group
                 self._queued.append((group, task))
-        self._waiting = waiting
-        self._dispatch()
+            return True
+        return False
 
     def _read_time(self, task: _SliceTask) -> float:
         layer = task.layer()
         return 0.0 if layer is None else self._read_times.get(layer, 0.0)
 
     def _dispatch(self) -> None:
-        """Start queued reads while slots and Dask's pool allow. Hold the lock."""
+        """Start reads while slots and Dask's pool allow. Hold the lock.
+
+        A waiting group starts only once a read slot would otherwise stay
+        idle, so until then it takes newer requests of its layers.
+        """
         limit = (
             self._max_reads
             if self._read_limit is None
             else self._read_limit.limit
         )
         index = 0
-        while (
-            index < len(self._queued)
-            and self._reads < limit
-            and not self._shutdown
-        ):
+        while self._reads < limit and not self._shutdown:
+            if index == len(self._queued):
+                if self._start_group():
+                    continue
+                return
             group, task = self._queued[index]
             # Dask tasks beyond the pool's idle threads would queue behind
             # the reads in flight. Reads of other data don't use the pool.
@@ -531,7 +533,7 @@ class _LayerSlicer:
         with self._lock:
             for weak_layer in group.tasks:
                 del self._started[weak_layer]
-            self._start_groups()
+            self._dispatch()
 
     def _on_slice_done(self, task: _SliceTask, future: Future[dict]) -> None:
         """Called when a task's future is done, on the main or a worker thread."""

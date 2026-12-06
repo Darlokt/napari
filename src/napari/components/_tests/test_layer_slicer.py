@@ -629,6 +629,27 @@ def test_group_waits_for_the_groups_of_its_layers(layer_slicer):
     assert frames == [{layer1: 1}, {layer1: 2, layer2: 1}]
 
 
+def test_group_takes_newer_requests_until_a_read_slot_is_free(
+    layer_slicer, monkeypatch
+):
+    """With every read slot busy, a group of a free layer still waits, so a
+    newer request replaces its request instead of being read after it."""
+    slow = FakeAsyncLayer()
+    other = FakeAsyncLayer()
+    frames = _record_ready(layer_slicer)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        monkeypatch.setattr(layer_slicer, '_executor', executor)
+        monkeypatch.setattr(layer_slicer, '_max_reads', 1)
+        with slow.lock:
+            [reading] = layer_slicer.submit(layers=[slow], dims=Dims())
+            _wait_until_running(reading)
+            [stale] = layer_slicer.submit(layers=[other], dims=Dims())
+            layer_slicer.submit(layers=[other], dims=Dims())
+            assert stale.cancelled()
+        layer_slicer.wait_until_idle(timeout=DEFAULT_TIMEOUT_SECS)
+    assert frames == [{slow: 1}, {other: 2}]
+
+
 @dataclass(frozen=True)
 class ChunkedSliceRequest(FakeSliceRequest):
     """A request that reads ``chunks`` Dask chunks and records its start."""
