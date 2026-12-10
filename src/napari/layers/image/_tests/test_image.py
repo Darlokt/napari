@@ -1073,6 +1073,24 @@ def test_adjust_contrast_limits_range_set_data():
     )
 
 
+@pytest.mark.parametrize('multiscale', [False, True])
+def test_auto_contrast_emits_limits_once_per_slice(multiscale):
+    volume = np.arange(128, dtype=np.float32).reshape(2, 8, 8)
+    data = [volume, volume[:, ::2, ::2]] if multiscale else volume
+    layer = Image(data, auto_contrast=True, contrast_limits=(0, 127))
+    if multiscale:
+        layer.data_level = 0
+        layer.corner_pixels = np.array([[0, 0, 0], [1, 7, 7]])
+
+    limits = []
+    layer.events.contrast_limits.connect(
+        lambda: limits.append(layer.contrast_limits)
+    )
+    layer._slice_dims(Dims(ndim=3, point=(1, 0, 0)))
+
+    assert limits == [[64, 127]]
+
+
 def test_ndisplay_3_auto_contrast():
     """Ensure toggle to 3D display with with continuous contrast.
 
