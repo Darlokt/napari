@@ -353,6 +353,30 @@ class ShapesSliceSuite:
         self.view.slice_key = (0,)
 
 
+class ShapesColorSuite:
+    """Replace all colors on a fixed mesh, excluding thumbnail updates."""
+
+    param_names = ['layout']
+    params = [('rectangles', 'mixed')]
+
+    def setup(self, layout):
+        n = 2_000
+        data = np.tile([[0, 0], [0, 2], [2, 2], [2, 0]], (n, 1, 1))
+        data[:, :, 0] += (3 * np.arange(n))[:, None]
+        types = ['rectangle', 'path'] if layout == 'mixed' else ['rectangle']
+        self.view = Shapes(
+            data, shape_type=types * (n // len(types))
+        )._data_view
+        colors = np.random.default_rng(0).random((2, n, 4), dtype=np.float32)
+        self.colors = itertools.cycle(colors)
+
+    def time_face_color(self, _layout):
+        self.view.face_color = next(self.colors)
+
+    def time_edge_color(self, _layout):
+        self.view.edge_color = next(self.colors)
+
+
 class ShapesPickingSuite:
     """Time the first and subsequent picks after changing planes."""
 

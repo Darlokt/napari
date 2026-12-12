@@ -717,15 +717,55 @@ class ShapeList:
             Should be 'edge' for edge_color or 'face' for face_color.
         """
         n_shapes = len(self.shapes)
-        if not np.array_equal(colors.shape, (n_shapes, 4)):
+        if colors.shape != (n_shapes, 4):
             raise ValueError(
                 f'{attribute}_color must have shape ({n_shapes}, 4)'
             )
 
-        update_method = getattr(self, f'update_{attribute}_colors')
-        indices = np.arange(len(colors))
-        update_method(indices, colors, update=False)
+        if n_shapes:
+            # Assign in one operation so the input can be a view of this array.
+            stored = (
+                self._face_color if attribute == 'face' else self._edge_color
+            )[:n_shapes]
+            stored[:] = colors
+            self._set_mesh_colors(stored, attribute)
         self._update_displayed()
+
+    def _set_mesh_colors(
+        self, colors: ShapeColorArray, attribute: Literal['edge', 'face']
+    ) -> None:
+        """Color the live triangles of every shape in layer order."""
+        mesh = self._mesh
+        starts = mesh.triangles_index[:-1]
+        face_counts = np.fromiter(
+            (shape.face_triangles_count for shape in self.shapes),
+            dtype=IndexDtype,
+            count=len(colors),
+        )
+        if attribute == 'face':
+            counts = face_counts
+        else:
+            starts = starts + face_counts
+            counts = self._slice_metadata.triangle_counts - face_counts
+
+        # With a uniform layout (e.g. rectangles), broadcast directly into
+        # the packed buffer without expanding the colors per triangle.
+        stride = mesh.triangles_index[1]
+        if len(colors) == 1 or (
+            np.all(np.diff(mesh.triangles_index) == stride)
+            and np.all(face_counts == face_counts[0])
+            and (attribute == 'face' or np.all(counts == counts[0]))
+        ):
+            blocks = mesh.triangles_colors.reshape(len(colors), stride, 4)
+            start = starts[0]
+            blocks[:, start : start + counts[0]] = colors[:, None]
+            return
+
+        # Shapes can have different sizes or unused slots after an edit.
+        for start, stop, color in zip(
+            starts, starts + counts, colors, strict=True
+        ):
+            mesh.triangles_colors[start:stop] = color
 
     @property
     def edge_widths(self) -> list[float]:

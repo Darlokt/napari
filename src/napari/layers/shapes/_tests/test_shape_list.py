@@ -546,6 +546,44 @@ def test_displayed_mesh_in_slice(shape_li_3d, plane, order):
     _assert_displayed_mesh(shape_li_3d, order)
 
 
+@pytest.mark.parametrize('attribute', ['face_color', 'edge_color'])
+def test_replace_colors_from_reversed_view(shape_li_3d, attribute):
+    """Read the entire input before overwriting colors in the same array."""
+    shapes = shape_li_3d
+    shapes.slice_key = (0,)
+    colors = np.eye(4, dtype=np.float32)
+    setattr(shapes, attribute, colors)
+    stored = getattr(shapes, attribute)
+    setattr(shapes, attribute, stored[::-1])
+    npt.assert_array_equal(stored, colors[::-1])
+    _assert_displayed_mesh(shapes, [0, 2])
+    shapes.slice_key = (1,)
+    _assert_displayed_mesh(shapes, [1, 3])
+
+
+def test_replace_colors_after_edits(shape_li):
+    """Color live face and edge rows, skipping padding and empty faces."""
+    shapes = shape_li
+    shapes.edit(1, np.array([[0, 0], [1, 0], [0, 1]]), new_type=Polygon)
+    shapes.edit(2, np.array([[2, 0], [2, 1]]), new_type=Path)
+    shapes.update_z_indices(range(4), [3, 0, 2, 1])
+    mesh = shapes._mesh
+    start = mesh.triangles_index[1] + shapes.shapes[1].triangles_count
+    padding = slice(start, mesh.triangles_index[2])
+    assert mesh.triangles_colors[padding].size > 0
+    mesh.triangles_colors[padding] = -1
+
+    faces = np.eye(4, dtype=np.float32)
+    edges = 1 - faces
+    with shapes.batched_updates():
+        shapes.face_color = faces
+        shapes.edge_color = edges
+    npt.assert_array_equal(shapes.face_color, faces)
+    npt.assert_array_equal(shapes.edge_color, edges)
+    npt.assert_array_equal(mesh.triangles_colors[padding], -1)
+    _assert_displayed_mesh(shapes, [1, 3, 2, 0])
+
+
 def test_empty_slice_clears_displayed_geometry(shape_li_3d):
     shape_li_3d.slice_key = (0,)
     shape_li_3d.slice_key = (0.5,)
