@@ -147,18 +147,18 @@ class _SurfaceSliceRequest:
         valid_faces = self.data[1][valid_faces_mask]
         faces = old_to_new[valid_faces]
 
-        values = vertex_colors = texcoords = None
-
-        # we can only get here if all the values/colors extra dimensions are not displayed
-        # which simplifies the logic (order still matters). We still need to remove non-displayed
-        # dimensions that relate do the vertices and not to the values/colors.
-        not_disp_for_values = [d for d in not_disp if d < extra_dims]
-        slice_values = tuple(point[not_disp_for_values].astype(int))
-
-        if self.vertex_colors is not None:
-            vertex_colors = self.vertex_colors[slice_values][valid_vertices]
+        # All value axes are hidden here. They lead the source array in
+        # data order, regardless of how the viewer orders the hidden axes.
+        frame_index = tuple(point[:extra_dims].astype(int))
+        values = texcoords = None
+        vertex_colors = self.vertex_colors
+        if vertex_colors is not None:
+            # Static (N, C) colors are shared by every frame.
+            if vertex_colors.ndim > 2:
+                vertex_colors = vertex_colors[frame_index]
+            vertex_colors = vertex_colors[valid_vertices]
         elif len(self.data) == 3:
-            values = values_orig[slice_values][valid_vertices]
+            values = values_orig[frame_index][valid_vertices]
 
         if self.texcoords is not None:
             texcoords = self.texcoords[valid_vertices]

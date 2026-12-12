@@ -263,6 +263,48 @@ def test_random_3D_multitimeseries_surface():
     assert layer._view_vertex_values.ndim == 1
 
 
+@pytest.mark.parametrize(
+    ('ndisplay', 'rows'), [(2, [0, 2, 3, 4]), (3, [0, 1, 2, 3, 4])]
+)
+@pytest.mark.parametrize('color_source', ['values', 'static', 'per_frame'])
+def test_surface_value_axes_use_source_order(ndisplay, rows, color_source):
+    """Only the 2D view filters out vertex 1, which lies outside z=0."""
+    vertices = np.array(
+        [[0, 0, 0], [1, 0, 0], [0, 0, 2], [0, 2, 0], [0, 3, 3]]
+    )
+    faces = np.array([[0, 2, 3], [1, 2, 3]])
+    values = np.arange(30).reshape(2, 3, 5)
+    rgba = np.arange(120).reshape(2, 3, 5, 4) / 120
+    if color_source == 'static':
+        colors = rgba[0, 0]
+    elif color_source == 'per_frame':
+        colors = rgba
+    else:
+        colors = None
+    layer = Surface((vertices, faces, values), vertex_colors=colors)
+
+    # Swapping the hidden axes must still select source frame (1, 0).
+    layer._slice_dims(
+        Dims(
+            ndim=5,
+            ndisplay=ndisplay,
+            point=(1, 0, 0, 0, 0),
+            order=(1, 0, 2, 3, 4),
+        )
+    )
+    if color_source == 'values':
+        np.testing.assert_array_equal(
+            layer._view_vertex_values, values[1, 0, rows]
+        )
+        assert layer._view_vertex_colors is None
+    else:
+        expected = rgba[0, 0] if color_source == 'static' else rgba[1, 0]
+        np.testing.assert_array_equal(
+            layer._view_vertex_colors, expected[rows]
+        )
+        assert layer._view_vertex_values is None
+
+
 def test_changing_surface():
     """Test changing surface layer data"""
     np.random.seed(0)
