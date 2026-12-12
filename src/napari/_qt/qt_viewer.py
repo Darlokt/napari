@@ -9,6 +9,7 @@ import weakref
 from collections import deque
 from concurrent.futures import Future
 from pathlib import Path
+from time import monotonic
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -18,7 +19,15 @@ from typing import (
 from weakref import WeakSet, ref
 
 import numpy as np
-from qtpy.QtCore import QCoreApplication, QObject, Qt, QUrl, Signal
+from qtpy.QtCore import (
+    QCoreApplication,
+    QEvent,
+    QObject,
+    Qt,
+    QThread,
+    QUrl,
+    Signal,
+)
 from qtpy.QtGui import (
     QGuiApplication,
     QImage,
@@ -118,6 +127,23 @@ def _npe2_decode_selected_filter(
     return None
 
 
+_SliceUpdate = (
+    dict[weakref.ReferenceType[Layer], Any]
+    | tuple[weakref.ReferenceType[Layer], int]
+)
+
+
+class _SliceUpdateEvent(QEvent):
+    """Carry a completed group or a failed request to the Qt viewer."""
+
+    event_type = QEvent.Type(QEvent.registerEventType())
+
+    def __init__(self, update: _SliceUpdate, group: _SliceGroupInfo) -> None:
+        super().__init__(self.event_type)
+        self.update = update
+        self.group = group
+
+
 class QtViewer(QSplitter):
     """Qt view for the napari Viewer model.
 
@@ -155,11 +181,6 @@ class QtViewer(QSplitter):
     """
 
     _instances: ClassVar[WeakSet[QtViewer]] = WeakSet()
-    # Slice responses, passed from the slicing thread to the main thread.
-    _slice_ready = Signal(object, object, arguments=['responses', 'group'])
-    _slice_failed = Signal(
-        object, object, object, arguments=['layer', 'request_id', 'group']
-    )
 
     # emitted from any thread when a future is done, handled on the main thread
     _future_ready = Signal(Future)
@@ -233,18 +254,16 @@ class QtViewer(QSplitter):
         self.setOrientation(Qt.Orientation.Vertical)
         self.addWidget(main_widget)
 
-        self._pending_slice_groups: deque[
-            tuple[dict[weakref.ReferenceType[Layer], Any], _SliceGroupInfo]
+        self._pending_slice_updates: deque[
+            tuple[_SliceUpdate, _SliceGroupInfo]
         ] = deque()
-        self._applying_slice_groups = False
+        self._applying_slice_updates = False
         self._presented_slice_ids: weakref.WeakKeyDictionary[Layer, int] = (
             weakref.WeakKeyDictionary()
         )
-        self._slice_ready.connect(self._on_slice_ready)
-        self._slice_failed.connect(self._on_slice_failed)
-        self.viewer._layer_slicer.events.ready.connect(self._emit_slice_ready)
+        self.viewer._layer_slicer.events.ready.connect(self._post_slice_ready)
         self.viewer._layer_slicer.events.failed.connect(
-            self._emit_slice_failed
+            self._post_slice_failed
         )
 
         self._on_active_change()
@@ -629,36 +648,59 @@ class QtViewer(QSplitter):
             self.dockConsole.setWidget(console)
             console.setParent(self.dockConsole)
 
-    def _emit_slice_ready(self, event: Event) -> None:
-        """Callback connected to `viewer._layer_slicer.events.ready`.
+    def _post_slice_ready(self, event: Event) -> None:
+        """Queue the slice response on the Qt thread before the worker returns."""
+        QCoreApplication.postEvent(
+            self, _SliceUpdateEvent(event.value, event.group)
+        )
 
-        Pass the slice response data to the main thread via a Qt signal.
-        Do not use ensure_main_thread on Qt objects because it creates
-        temporary objects that result in deadlocks on CI.
-        """
-        self._slice_ready.emit(event.value, event.group)
+    def _post_slice_failed(self, event: Event) -> None:
+        update = (event.layer, event.request_id)
+        QCoreApplication.postEvent(
+            self, _SliceUpdateEvent(update, event.group)
+        )
+        event.handled = True
 
-    def _on_slice_ready(
-        self,
-        responses: dict[weakref.ReferenceType[Layer], Any],
-        group: _SliceGroupInfo,
-    ) -> None:
-        """Apply complete slice groups on the main thread."""
-        self._pending_slice_groups.append((responses, group))
-        if self._applying_slice_groups:
+    def customEvent(self, event: QEvent) -> None:
+        if not isinstance(event, _SliceUpdateEvent):
+            super().customEvent(event)
+            return
+
+        self._pending_slice_updates.append((event.update, event.group))
+        if self._applying_slice_updates:
             return
 
         # A listener can process Qt events while receiving a layer update.
-        # Drain nested deliveries in order after the current group.
-        self._applying_slice_groups = True
+        # Apply nested deliveries in order after the current group.
+        self._applying_slice_updates = True
         try:
             with self.canvas._hold_draw():
-                while self._pending_slice_groups:
-                    self._apply_slice_group(
-                        *self._pending_slice_groups.popleft()
-                    )
+                while self._pending_slice_updates:
+                    update, group = self._pending_slice_updates.popleft()
+                    if isinstance(update, tuple):
+                        self._on_slice_failed(*update, group)
+                    else:
+                        self._apply_slice_group(update, group)
         finally:
-            self._applying_slice_groups = False
+            self._applying_slice_updates = False
+
+    def _wait_until_slices_applied(self, timeout: float | None = None) -> None:
+        """Wait for background slices and apply their queued responses."""
+        if QThread.currentThread() != self.thread():
+            raise RuntimeError(
+                'Slice updates must be applied on the Qt thread'
+            )
+        if self._applying_slice_updates:
+            raise RuntimeError(
+                'Cannot wait for slices while applying slice updates'
+            )
+        slicer = self.viewer._layer_slicer
+        # A loaded observer may call us while submit() is pausing dispatch.
+        if slicer._submitting:
+            raise RuntimeError('Cannot wait for slices during submission')
+        slicer.wait_until_idle(timeout=timeout)
+        # Both outcomes are posted before the slicer releases the group.
+        QCoreApplication.sendPostedEvents(self, _SliceUpdateEvent.event_type)
 
     def _can_apply_slice(self, layer: Layer, request_id: int) -> bool:
         return (
@@ -716,10 +758,6 @@ class QtViewer(QSplitter):
         if self._can_apply_slice(layer, request_id):
             layer._refresh_sync(thumbnail=True, highlight=True)
 
-    def _emit_slice_failed(self, event: Event) -> None:
-        self._slice_failed.emit(event.layer, event.request_id, event.group)
-        event.handled = True
-
     def _on_slice_failed(
         self,
         weak_layer: weakref.ReferenceType[Layer],
@@ -732,7 +770,10 @@ class QtViewer(QSplitter):
             group.generation,
         )
         if (layer := weak_layer()) is not None:
-            layer._slicing_state._update_loaded_slice_id(request_id)
+            try:
+                layer._slicing_state._update_loaded_slice_id(request_id)
+            except Exception as error:  # noqa: BLE001 - finish queued updates
+                self.viewer._layer_slicer._report_error(error)
 
     def _on_active_change(self) -> None:
         """When active layer changes change keymap handler."""
@@ -1086,14 +1127,6 @@ class QtViewer(QSplitter):
                 f'screenshot size must be 2 values, got {len(size)}'
             )
 
-        try:
-            self.viewer._layer_slicer.wait_until_idle(timeout=5)
-        except TimeoutError as e:  # pragma: no cover
-            raise TimeoutError(
-                'Slicing was too slow. Wait for all layers to load before taking a screenshot, '
-                'or disable async slicing in Preferences->Experimental.'
-            ) from e
-
         if fit_to_data_extent:
             # Use the same scene parameter calculations as in viewer_model.fit_to_view
             ndisplay = self.viewer.dims.ndisplay
@@ -1116,6 +1149,7 @@ class QtViewer(QSplitter):
         with self.resize_canvas(size, scale):
             if fit_to_data_extent:
                 self.viewer.fit_to_view(margin=0)
+            self._prepare_screenshot()
             if self._welcome_widget.isVisible():
                 img = self.canvas.native.grab().toImage()
             else:
@@ -1126,6 +1160,27 @@ class QtViewer(QSplitter):
                 add_flash_animation(self)
 
             return img
+
+    def _prepare_screenshot(self) -> None:
+        def wait_for_slices(timeout: float) -> None:
+            try:
+                self._wait_until_slices_applied(timeout=timeout)
+            except TimeoutError as e:
+                raise TimeoutError(
+                    'Slicing was too slow. Wait for all layers to load before taking a screenshot, '
+                    'or disable async slicing in Preferences->Experimental.'
+                ) from e
+
+        timeout = 5
+        deadline = monotonic() + timeout
+        # The pre-draw needs the layer's current displayed axes to request
+        # the right multiscale tiles for the capture geometry.
+        wait_for_slices(timeout)
+        if not self._welcome_widget.isVisible():
+            # The framebuffer draw event runs after Vispy renders, so
+            # update overlays and apply new slices before grabbing it.
+            self.canvas.on_draw(None)
+            wait_for_slices(max(0.0, deadline - monotonic()))
 
     @contextlib.contextmanager
     def resize_canvas(
@@ -1152,7 +1207,10 @@ class QtViewer(QSplitter):
         size_arr = (size_arr * scale).astype(np.int64)
 
         camera.zoom = old_zoom * scale
-        canvas.size = tuple(size_arr)
+        # A native resize can draw synchronously before the capture is fitted.
+        # Request tiles from the explicit pre-draw at the capture geometry.
+        with self.viewer._defer_slicing():
+            canvas.size = tuple(size_arr)
         try:
             yield
         finally:

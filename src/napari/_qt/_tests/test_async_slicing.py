@@ -6,7 +6,8 @@ from functools import partial
 
 import numpy as np
 import pytest
-from qtpy.QtCore import QCoreApplication, QEvent, QObject, Signal
+from qtpy.QtCore import QCoreApplication, QEvent, QObject, QTimer, Signal
+from qtpy.QtGui import QImage, QPixmap
 from vispy.visuals import VolumeVisual
 
 from napari import Viewer
@@ -264,6 +265,228 @@ def test_async_slice_image_loaded(make_napari_viewer, qtbot, rng):
 
 
 @pytest.mark.usefixtures('_enable_async')
+def test_wait_until_idle_applies_slice_without_running_timer(
+    make_napari_viewer, qtbot
+):
+    viewer = make_napari_viewer()
+    data = np.arange(4 * 5 * 6).reshape(4, 5, 6)
+    image = Image(data)
+    vispy_layer = setup_viewer_for_async_slicing(viewer, image)
+
+    viewer.dims.current_step = (2, 0, 0)
+    QTimer.singleShot(0, lambda: viewer.dims.set_current_step(0, 3))
+    viewer.wait_until_idle(timeout=5)
+
+    assert viewer.dims.current_step[0] == 2
+    assert image.loaded
+    np.testing.assert_array_equal(vispy_layer.node._data, data[2])
+
+    qtbot.waitUntil(lambda: viewer.dims.current_step[0] == 3)
+    qtbot.waitUntil(lambda: image.loaded)
+    np.testing.assert_array_equal(vispy_layer.node._data, data[3])
+
+
+@pytest.mark.usefixtures('_enable_async')
+def test_wait_until_idle_preserves_newer_sync_surface(make_napari_viewer):
+    viewer = make_napari_viewer()
+    vertices = np.array([[0, 0], [1, 0], [0, 1]], dtype=float)
+    faces = np.array([[0, 1, 2]])
+    values = np.arange(9, dtype=float).reshape(3, 3)
+    with viewer._layer_slicer.force_sync():
+        surface = viewer.add_surface((vertices, faces, values))
+        viewer.dims.set_current_step(0, 0)
+    node = viewer.window._qt_viewer.layer_to_visual[surface].node
+
+    viewer.dims.set_current_step(0, 1)
+    viewer._layer_slicer.wait_until_idle(timeout=5)
+    assert not surface.loaded
+    np.testing.assert_array_equal(
+        node.mesh_data.get_vertex_values(), values[0]
+    )
+
+    with viewer._layer_slicer.force_sync():
+        viewer.dims.set_current_step(0, 2)
+    viewer.wait_until_idle(timeout=5)
+    assert surface.loaded
+    np.testing.assert_array_equal(surface._view_vertex_values, values[2])
+    np.testing.assert_array_equal(
+        node.mesh_data.get_vertex_values(), values[2]
+    )
+
+
+@pytest.mark.usefixtures('_enable_async')
+def test_wait_until_idle_rejects_wait_during_submission(make_napari_viewer):
+    viewer = make_napari_viewer()
+    image = Image(np.zeros((3, 4, 5)))
+    setup_viewer_for_async_slicing(viewer, image)
+    errors = []
+
+    def wait_on_submission():
+        if not image.loaded:
+            try:
+                viewer.wait_until_idle(timeout=0)
+            except RuntimeError as error:
+                errors.append(str(error))
+
+    image.events.loaded.connect(wait_on_submission)
+    viewer.dims.set_current_step(0, 2)
+    viewer.wait_until_idle(timeout=5)
+    assert errors == ['Cannot wait for slices during submission']
+    assert image.loaded
+
+
+@pytest.mark.usefixtures('_enable_async')
+def test_wait_until_idle_applies_tile_reload_after_group(make_napari_viewer):
+    viewer = make_napari_viewer()
+    data = np.arange(4 * 8 * 12).reshape(4, 8, 12)
+    image = Image([data, data[::2, ::2, ::2]], multiscale=True, rgb=False)
+    visual = setup_viewer_for_async_slicing(viewer, image)
+    sibling = Image(data + 1)
+    sibling_visual = setup_viewer_for_async_slicing(viewer, sibling)
+    viewer.dims.set_current_step(0, 2)
+    viewer._layer_slicer.wait_until_idle(timeout=5)
+
+    # A same-plane tile reload can arrive before Qt presents the group.
+    image._data_level = 0
+    image.corner_pixels = np.array([[0, 2, 3], [0, 5, 6]])
+    image.events.reload(Event('reload', layer=image))
+    viewer.wait_until_idle(timeout=5)
+
+    assert image.loaded
+    assert sibling.loaded
+    np.testing.assert_array_equal(visual.node._data, data[2, 2:6, 3:7])
+    np.testing.assert_allclose(sibling_visual.node._data, sibling.data[2])
+
+
+@pytest.mark.usefixtures('_enable_async')
+def test_wait_until_idle_rejects_wait_from_loaded_callback(make_napari_viewer):
+    viewer = make_napari_viewer()
+    data = np.arange(4 * 5 * 6).reshape(4, 5, 6)
+    first = Image(data)
+    second = Image(data + 200)
+    first_visual = setup_viewer_for_async_slicing(viewer, first)
+    second_visual = setup_viewer_for_async_slicing(viewer, second)
+    errors = []
+
+    def request_next_plane():
+        if first.loaded and viewer.dims.current_step[0] == 2:
+            viewer.dims.set_current_step(0, 3)
+            try:
+                viewer.wait_until_idle(timeout=5)
+            except RuntimeError as error:
+                errors.append(str(error))
+
+    first.events.loaded.connect(request_next_plane)
+    viewer.dims.set_current_step(0, 2)
+    viewer.wait_until_idle(timeout=5)
+    viewer.wait_until_idle(timeout=5)
+
+    assert errors == ['Cannot wait for slices while applying slice updates']
+    assert first.loaded
+    assert second.loaded
+    np.testing.assert_array_equal(first_visual.node._data, data[3])
+    np.testing.assert_array_equal(second_visual.node._data, data[3] + 200)
+
+
+@pytest.mark.usefixtures('_enable_async')
+@pytest.mark.parametrize('canvas_only', [True, False])
+def test_screenshot_applies_slices_before_draw_and_capture(
+    make_napari_viewer, monkeypatch, canvas_only
+):
+    viewer = make_napari_viewer()
+    data = np.arange(4 * 8 * 12).reshape(4, 8, 12)
+    image = Image([data, data[::2, ::2, ::2]], multiscale=True, rgb=False)
+    vispy_layer = setup_viewer_for_async_slicing(viewer, image)
+    image.locked_data_level = 0
+    viewer.wait_until_idle(timeout=5)
+    qt_viewer = viewer.window._qt_viewer
+    original_draw = qt_viewer.canvas.on_draw
+
+    def draw_and_change_slice(event):
+        assert image.loaded
+        assert image._slice_input.displayed == list(viewer.dims.displayed)
+        original_draw(event)
+        viewer.dims.set_current_step(0, 2)
+
+    def assert_slice_applied():
+        assert image.loaded
+        np.testing.assert_array_equal(vispy_layer.node._data, data[2].T)
+
+    def grab_framebuffer():
+        assert_slice_applied()
+        return QImage(1, 1, QImage.Format.Format_RGBA8888)
+
+    def grab_window():
+        assert_slice_applied()
+        return QPixmap(1, 1)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(qt_viewer.canvas, 'on_draw', draw_and_change_slice)
+        viewer.dims.order = (0, 2, 1)
+        if canvas_only:
+            patch.setattr(
+                qt_viewer.canvas.native, 'grabFramebuffer', grab_framebuffer
+            )
+            viewer.export_figure()
+        else:
+            patch.setattr(viewer.window._qt_window, 'grab', grab_window)
+            viewer.screenshot(canvas_only=False, flash=False)
+
+
+def test_screenshot_waits_share_one_timeout(make_napari_viewer, monkeypatch):
+    qt_viewer = make_napari_viewer().window._qt_viewer
+    clock = iter((1.0, 4.0))
+    wait_timeouts = []
+
+    def wait_for_slices(timeout):
+        wait_timeouts.append(timeout)
+        if len(wait_timeouts) == 2:
+            raise TimeoutError
+
+    with monkeypatch.context() as patch:
+        patch.setattr('napari._qt.qt_viewer.monotonic', lambda: next(clock))
+        patch.setattr(qt_viewer, '_wait_until_slices_applied', wait_for_slices)
+        with pytest.raises(TimeoutError, match='Slicing was too slow'):
+            qt_viewer._prepare_screenshot()
+
+    assert wait_timeouts == [5, 2]
+
+
+def test_screenshot_resize_does_not_request_intermediate_slice(
+    make_napari_viewer, monkeypatch
+):
+    viewer = make_napari_viewer()
+    image = viewer.add_image(np.zeros((8, 8)))
+    canvas = viewer.window._qt_viewer.canvas
+    original_size = canvas.size
+    size_property = type(canvas).size
+    layer_draws = 0
+
+    def resize_and_draw(canvas, size):
+        size_property.__set__(canvas, size)
+        if canvas.size != original_size:
+            canvas.on_draw()
+
+    def record_draw(**kwargs):
+        nonlocal layer_draws
+        layer_draws += 1
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            type(canvas), 'size', size_property.setter(resize_and_draw)
+        )
+        patch.setattr(image, '_update_draw', record_draw)
+        patch.setattr(
+            canvas.native,
+            'grabFramebuffer',
+            lambda: QImage(1, 1, QImage.Format.Format_RGBA8888),
+        )
+        viewer.screenshot(size=(48, 64))
+
+    assert layer_draws == 1
+
+
+@pytest.mark.usefixtures('_enable_async')
 def test_async_slice_vectors_on_current_step_change(make_napari_viewer, qtbot):
     viewer = make_napari_viewer()
     data = np.array(
@@ -516,8 +739,9 @@ def test_async_slice_groups_hold_scene_draw_during_nested_events(
 
 
 @pytest.mark.usefixtures('_enable_async')
+@pytest.mark.parametrize('wait', [False, True])
 def test_async_slice_failure_updates_loaded_on_main_thread(
-    make_napari_viewer, qtbot, rng, monkeypatch
+    make_napari_viewer, qtbot, rng, monkeypatch, wait
 ):
     viewer = make_napari_viewer()
     image = Image(rng.random((3, 4, 5)))
@@ -527,9 +751,14 @@ def test_async_slice_failure_updates_loaded_on_main_thread(
 
     groups = _record_slice_groups(viewer, monkeypatch)
     failed = []
-    viewer.window._qt_viewer._slice_failed.connect(
-        lambda layer, request_id, group: failed.append((layer(), group))
-    )
+    qt_viewer = type(viewer.window._qt_viewer)
+    on_failure = qt_viewer._on_slice_failed
+
+    def record_failure(self, layer, request_id, group):
+        failed.append((layer(), group))
+        on_failure(self, layer, request_id, group)
+
+    monkeypatch.setattr(qt_viewer, '_on_slice_failed', record_failure)
     errors = []
     loaded_threads = []
     make_request = image._slicing_state._make_slice_request
@@ -556,8 +785,16 @@ def test_async_slice_failure_updates_loaded_on_main_thread(
 
     viewer.dims.set_current_step(0, 2)
     assert not image.loaded
-    qtbot.waitUntil(lambda: image.loaded and bool(errors))
-    wait_until_vispy_image_data_equal(qtbot, sibling_visual, sibling.data[2])
+    if wait:
+        viewer.wait_until_idle(timeout=5)
+        assert image.loaded
+        assert sibling.loaded
+        np.testing.assert_allclose(sibling_visual.node._data, sibling.data[2])
+    else:
+        qtbot.waitUntil(lambda: image.loaded and bool(errors))
+        wait_until_vispy_image_data_equal(
+            qtbot, sibling_visual, sibling.data[2]
+        )
 
     assert len(errors) == 1
     assert str(errors[0]) == 'failed to read slice'
