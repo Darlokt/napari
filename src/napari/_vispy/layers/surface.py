@@ -34,7 +34,7 @@ class VispySurfaceLayer(VispyBaseLayer):
         self._texture_filter = None
         self._light_direction = np.array((1.0, 1.0, 1.0))
         self._meshdata = None
-        self._scalar_mesh_key: tuple | None = None
+        self._mesh_reuse_key: tuple | None = None
         super().__init__(layer, node, font_info=font_info, **kwargs)
 
         self.layer.events.colormap.connect(self._on_colormap_change)
@@ -113,20 +113,26 @@ class VispySurfaceLayer(VispyBaseLayer):
     def _set_mesh_data(
         self, vertices, faces, vertex_values, vertex_colors
     ) -> None:
-        """Keep VisPy's indexed positions and normals across scalar frames."""
+        """Keep VisPy's indexed positions and normals across color frames."""
         layer = self.layer
         key = None
+        scalar = vertex_values is not None and vertex_colors is None
+        rgba = (
+            vertex_values is None
+            and vertex_colors is not None
+            and vertex_colors.shape[-1] == 4
+        )
         if (
             vertices is not None
-            and vertex_values is not None
-            and vertex_colors is None
+            and (scalar or rgba)
             and layer.texture is None
             and layer.texcoords is None
             and layer._view_texcoords is None
         ):
-            # Reject replacements and layout or material changes before
-            # comparing the actual geometry, which can change in place.
+            # Switching sources needs a new mesh because setting values
+            # leaves any previous vertex colors in place and vice versa.
             key = (
+                rgba,
                 id(layer.vertices),
                 id(layer.faces),
                 layer._slice_input.ndisplay,
@@ -138,11 +144,14 @@ class VispySurfaceLayer(VispyBaseLayer):
             )
             mesh = self.node.mesh_data
             if (
-                key == self._scalar_mesh_key
+                key == self._mesh_reuse_key
                 and np.array_equal(vertices, mesh.get_vertices())
                 and np.array_equal(faces, mesh.get_faces())
             ):
-                mesh.set_vertex_values(vertex_values)
+                if rgba:
+                    mesh.set_vertex_colors(vertex_colors)
+                else:
+                    mesh.set_vertex_values(vertex_values)
                 self.node.mesh_data_changed()
                 return
 
@@ -157,7 +166,7 @@ class VispySurfaceLayer(VispyBaseLayer):
             vertex_values=vertex_values,
             vertex_colors=vertex_colors,
         )
-        self._scalar_mesh_key = key
+        self._mesh_reuse_key = key
 
     def _on_texture_change(self) -> None:
         """Update or apply the texture filter"""

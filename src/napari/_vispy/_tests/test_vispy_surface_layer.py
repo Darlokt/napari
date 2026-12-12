@@ -35,18 +35,26 @@ def test_shading(cube_layer):
 
 
 @pytest.mark.parametrize('ndisplay', [2, 3])
-def test_surface_scalar_frames_reuse_mesh(ndisplay):
+@pytest.mark.parametrize('colors', [False, True], ids=['scalar', 'rgba'])
+def test_surface_frames_reuse_mesh(ndisplay, colors):
     vertices = np.array([[0, 0, 0], [0, 1, 0], [0, 0, 1]], dtype=np.float32)
     faces = np.array([[0, 1, 2]])
     values = np.arange(6).reshape(2, 3)
-    layer = Surface((vertices, faces, values), shading='smooth')
+    rgba = np.arange(24, dtype=np.float32).reshape(2, 3, 4) / 24
+    layer = Surface(
+        (vertices, faces, values),
+        vertex_colors=rgba if colors else None,
+        shading='smooth',
+    )
     dims = Dims(ndim=4, ndisplay=ndisplay)
     layer._slice_dims(dims)
     visual = VispySurfaceLayer(layer, font_info=FontInfo())
     mesh = visual.node.mesh_data
     positions = mesh.get_vertices(indexed='faces')
     normals = mesh.get_vertex_normals(indexed='faces')
-    old_values = mesh.get_vertex_values(indexed='faces')
+    frames = rgba if colors else values
+    get_attr = mesh.get_vertex_colors if colors else mesh.get_vertex_values
+    old_frame = get_attr(indexed='faces')
 
     dims.set_current_step(0, 1)
     with patch.object(
@@ -58,9 +66,67 @@ def test_surface_scalar_frames_reuse_mesh(ndisplay):
     assert visual.node.mesh_data is mesh
     assert mesh.get_vertices(indexed='faces') is positions
     assert mesh.get_vertex_normals(indexed='faces') is normals
-    np.testing.assert_array_equal(old_values, values[0, faces[:, ::-1]])
+    np.testing.assert_array_equal(old_frame, frames[0, faces[:, ::-1]])
     np.testing.assert_array_equal(
-        mesh.get_vertex_values(indexed='faces'), values[1, faces[:, ::-1]]
+        get_attr(indexed='faces'), frames[1, faces[:, ::-1]]
+    )
+
+
+def test_surface_switch_between_scalars_and_rgba():
+    vertices = np.array([[0, 0, 0], [0, 1, 0], [0, 0, 1]])
+    faces = np.array([[0, 1, 2]])
+    values = np.arange(6).reshape(2, 3)
+    rgba = np.arange(24).reshape(2, 3, 4) / 24
+    layer = Surface((vertices, faces, values))
+    layer._slice_dims(Dims(ndim=4, ndisplay=3))
+    visual = VispySurfaceLayer(layer, font_info=FontInfo())
+    scalar_mesh = visual.node.mesh_data
+
+    layer.vertex_colors = rgba
+    color_mesh = visual.node.mesh_data
+    assert color_mesh is not scalar_mesh
+    assert color_mesh.get_vertex_values() is None
+    np.testing.assert_array_equal(color_mesh.get_vertex_colors(), rgba[0])
+
+    layer.vertex_colors = None
+    mesh = visual.node.mesh_data
+    assert mesh is not color_mesh
+    assert mesh.get_vertex_colors() is None
+    np.testing.assert_array_equal(mesh.get_vertex_values(), values[0])
+
+
+def test_surface_rgba_refresh_and_empty_frame():
+    vertices = np.array([[0, 0, 0], [0, 1, 0], [0, 0, 1], [0, 1, 1]])
+    faces = np.array([[0, 1, 2], [1, 3, 2]])
+    rgba = np.ones((2, 4, 4), dtype=np.float32)
+    layer = Surface((vertices, faces, np.ones((2, 4))), vertex_colors=rgba)
+    dims = Dims(ndim=4, ndisplay=3)
+    layer._slice_dims(dims)
+    visual = VispySurfaceLayer(layer, font_info=FontInfo())
+    mesh = visual.node.mesh_data
+    mesh.get_vertex_colors(indexed='faces')
+
+    rgba[0, 1, 3] = 0.25
+    layer.refresh()
+    assert visual.node.mesh_data is mesh
+    np.testing.assert_array_equal(
+        mesh.get_vertex_colors(indexed='faces'), rgba[0, faces[:, ::-1]]
+    )
+
+    faces[:] = faces[::-1]
+    layer.refresh()
+    assert visual.node.mesh_data is not mesh
+    mesh = visual.node.mesh_data
+    np.testing.assert_array_equal(mesh.get_faces(), faces[:, ::-1])
+
+    dims.set_current_step(0, 2)
+    layer._slice_dims(dims)
+    assert visual.node.mesh_data.is_empty()
+    dims.set_current_step(0, 1)
+    layer._slice_dims(dims)
+    assert visual.node.mesh_data is not mesh
+    np.testing.assert_array_equal(
+        visual.node.mesh_data.get_vertex_colors(), rgba[1]
     )
 
 
@@ -134,7 +200,7 @@ def test_surface_material_change_rebuilds_mesh(cube_layer, attribute, value):
 
 
 @pytest.mark.parametrize('source', ['colors', 'uv', 'texture'])
-def test_surface_reuse_requires_scalar_colors(cube_layer, source):
+def test_surface_mixed_attributes_rebuild_mesh(cube_layer, source):
     cube_layer._slice_dims(Dims(ndim=3, ndisplay=3))
     visual = VispySurfaceLayer(cube_layer, font_info=FontInfo())
     if source == 'colors':

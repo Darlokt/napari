@@ -74,8 +74,9 @@ def test_async_out_of_bounds_layer_loaded(make_napari_viewer, qtbot):
 
 @pytest.mark.usefixtures('_enable_async')
 @pytest.mark.parametrize('colors', [False, True])
+@pytest.mark.parametrize('textured', [False, True])
 def test_async_surface_computes_before_presentation(
-    make_napari_viewer, qtbot, colors
+    make_napari_viewer, qtbot, colors, textured
 ):
     """Applying a completed surface slice must not start Dask on Qt."""
     import dask.array as da
@@ -92,13 +93,15 @@ def test_async_surface_computes_before_presentation(
                 da.from_array(values, chunks=(1, 3)),
             ),
             vertex_colors=da.asarray(rgba) if colors else None,
-            texcoords=da.asarray(rgba[0, :, :2]),
-            texture=np.ones((4, 4, 3), dtype=np.float32),
+            texcoords=da.asarray(rgba[0, :, :2]) if textured else None,
+            texture=np.ones((4, 4, 3), dtype=np.float32) if textured else None,
             contrast_limits=(0, 5),
             cache=False,
         )
         viewer.dims.set_current_step(0, 0)
 
+    visual = viewer.window._qt_viewer.canvas.layer_to_visual[layer]
+    original_mesh = visual.node.mesh_data
     threads = []
     with Callback(start=lambda _: threads.append(threading.current_thread())):
         viewer.dims.set_current_step(0, 1)
@@ -106,13 +109,16 @@ def test_async_surface_computes_before_presentation(
 
     assert threads
     assert threading.main_thread() not in threads
-    visual = viewer.window._qt_viewer.canvas.layer_to_visual[layer]
     mesh = visual.node.mesh_data
+    if textured:
+        assert mesh is not original_mesh
+        np.testing.assert_array_equal(layer._view_texcoords, rgba[0, :, :2])
+    else:
+        assert mesh is original_mesh
     if colors:
         np.testing.assert_allclose(mesh.get_vertex_colors(), rgba[1])
     else:
         np.testing.assert_array_equal(mesh.get_vertex_values(), values[1])
-    np.testing.assert_array_equal(layer._view_texcoords, rgba[0, :, :2])
 
 
 @pytest.mark.usefixtures('_enable_async')
