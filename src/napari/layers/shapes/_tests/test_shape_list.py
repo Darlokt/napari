@@ -2,6 +2,7 @@ import numpy as np
 import numpy.testing as npt
 import pytest
 
+from napari.layers.shapes import _shape_list
 from napari.layers.shapes._shape_list import ShapeList
 from napari.layers.shapes._shapes_models import Path, Polygon, Rectangle
 from napari.layers.shapes.shape_types import IndexDtype
@@ -56,6 +57,50 @@ def test_adding_to_shape_list():
     shape_list.add(shape)
     assert len(shape_list.shapes) == 1
     assert shape_list.shapes[0] == shape
+
+
+def test_first_batch_reuses_packed_arrays(monkeypatch):
+    """Keep the freshly packed arrays, but never borrow the caller's colors."""
+    packed = {}
+    allocate = _shape_list._preallocate_arrays
+
+    def record_arrays(shapes, sizes):
+        arrays = allocate(shapes, sizes)
+        packed.update(arrays)
+        return arrays
+
+    monkeypatch.setattr(_shape_list, '_preallocate_arrays', record_arrays)
+    shapes = ShapeList()
+    square = Rectangle([[0, 0], [4, 4]], z_index=1)
+    path = Path([[5, 5], [6, 8]])
+    colors = np.eye(2, 4, dtype=np.float32)
+    shapes.add([square, path], face_color=colors, edge_color=colors)
+
+    mesh = shapes._mesh
+    assert shapes._z_index is packed['z_index']
+    assert shapes._vertices is packed['vertices']
+    assert mesh.vertices is packed['mesh_vertices']
+    assert mesh.triangles is packed['mesh_triangles']
+    assert mesh.triangles_colors is packed['mesh_triangles_colors']
+    colors[:] = 0
+    npt.assert_array_equal(shapes.face_color, np.eye(2, 4))
+    npt.assert_array_equal(shapes.edge_color, np.eye(2, 4))
+    _assert_displayed_mesh(shapes, [1, 0])
+
+    shapes.add([Rectangle([[10, 10], [12, 12]])])
+    shapes.update_edge_width(1, 2)
+    _assert_displayed_mesh(shapes, [1, 2, 0])
+
+
+def test_repacking_after_clear():
+    """An empty destination can still affect dtype promotion."""
+    square = Rectangle([[0, 0], [4, 4]])
+    shapes = ShapeList([square])
+    shapes.remove_all()
+    dtype = shapes._vertices.dtype
+    shapes.add([square])
+    assert shapes._vertices.dtype == dtype
+    _assert_displayed_mesh(shapes, [0])
 
 
 def test_reset_bounding_box_rotation():

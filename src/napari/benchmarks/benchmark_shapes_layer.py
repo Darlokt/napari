@@ -405,6 +405,16 @@ class ShapesPickingSuite:
         return self.layer
 
 
+class ShapesPackingSuite:
+    """Measure peak memory while packing a large initial batch."""
+
+    def setup(self):
+        self.data = convex_polygons_gen(n_shapes=500, n_points=128)
+
+    def peakmem_create_layer(self):
+        Shapes(self.data, shape_type='polygon')
+
+
 class ShapesInteractionBoxSuite:
     """Compare layer construction with the cost of first using edit handles."""
 

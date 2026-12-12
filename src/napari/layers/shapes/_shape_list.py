@@ -344,6 +344,17 @@ def _fill_arrays(
         triangles_offset += n_edge_triangles
 
 
+def _append_packed(current: np.ndarray, batch: np.ndarray) -> np.ndarray:
+    """Reuse a freshly packed batch when concatenation would only copy it."""
+    if (
+        len(current) == 0
+        and current.dtype == batch.dtype
+        and current.shape[1:] == batch.shape[1:]
+    ):
+        return batch
+    return np.concatenate((current, batch))
+
+
 def _batch_dec(meth):
     """
     Decorator to apply `self.batched_updates` to the current method.
@@ -991,40 +1002,31 @@ class ShapeList:
         arrays : dict
             Dictionary containing filled arrays
         """
-        z_index = arrays['z_index']
-        vertices = arrays['vertices']
-
-        mesh_vertices = arrays['mesh_vertices']
-
-        mesh_triangles = arrays['mesh_triangles']
-        mesh_triangles_colors = arrays['mesh_triangles_colors']
-
-        vertices_index = arrays['vertices_index']
-        mesh_triangles_index = arrays['mesh_triangles_index']
-        mesh_vertices_index = arrays['mesh_vertices_index']
-
-        # assemble properties
-        self._z_index = np.append(self._z_index, z_index, axis=0)
+        # Only the packed arrays are ours. Per-shape colors may be views
+        # of caller-owned data, even for the first batch.
+        self._z_index = _append_packed(self._z_index, arrays['z_index'])
         self._face_color = np.vstack((self._face_color, face_colors))
         self._edge_color = np.vstack((self._edge_color, edge_colors))
-        self._vertices = np.vstack((self._vertices, vertices))
+        self._vertices = _append_packed(self._vertices, arrays['vertices'])
+
+        mesh = self._mesh
+        mesh.vertices = _append_packed(mesh.vertices, arrays['mesh_vertices'])
+        mesh.triangles = _append_packed(
+            mesh.triangles, arrays['mesh_triangles']
+        )
+        mesh.triangles_colors = _append_packed(
+            mesh.triangles_colors, arrays['mesh_triangles_colors']
+        )
+
+        # Each index array starts with a zero that precedes the first batch.
         self._vertices_index = np.append(
-            self._vertices_index, vertices_index, axis=0
+            self._vertices_index, arrays['vertices_index'], axis=0
         )
-
-        self._mesh.vertices = np.vstack((self._mesh.vertices, mesh_vertices))
-        self._mesh.vertices_index = np.append(
-            self._mesh.vertices_index, mesh_vertices_index, axis=0
+        mesh.vertices_index = np.append(
+            mesh.vertices_index, arrays['mesh_vertices_index'], axis=0
         )
-
-        self._mesh.triangles = np.vstack(
-            (self._mesh.triangles, mesh_triangles)
-        )
-        self._mesh.triangles_index = np.append(
-            self._mesh.triangles_index, mesh_triangles_index, axis=0
-        )
-        self._mesh.triangles_colors = np.vstack(
-            (self._mesh.triangles_colors, mesh_triangles_colors)
+        mesh.triangles_index = np.append(
+            mesh.triangles_index, arrays['mesh_triangles_index'], axis=0
         )
 
     def _add_multiple_shapes(
