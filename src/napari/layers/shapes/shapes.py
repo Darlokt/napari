@@ -4,7 +4,7 @@ import warnings
 from collections.abc import Callable, Collection, Iterable, Sized
 from contextlib import contextmanager
 from copy import copy, deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
@@ -18,6 +18,7 @@ from napari.layers.base._base_mouse_bindings import (
     highlight_box_handles,
     transform_with_box,
 )
+from napari.layers.base._slice import _next_request_id
 from napari.layers.shapes._accelerated_triangulate_dispatch import (
     warmup_numba_cache,
 )
@@ -88,6 +89,21 @@ if TYPE_CHECKING:
     import pandas as pd
 
     from napari.layers.utils._slice_input import _SliceInput, _ThickNDSlice
+
+
+@dataclass(frozen=True)
+class _ShapesSliceRequest:
+    """Travel with a group without touching the live layer on a worker."""
+
+    slice_input: _SliceInput
+    id: int = field(default_factory=_next_request_id)
+
+    @property
+    def request_id(self) -> int:
+        return self.id
+
+    def __call__(self) -> _ShapesSliceRequest:
+        return self
 
 
 @dataclass(frozen=True)
@@ -3414,6 +3430,12 @@ class Shapes(Layer):
 
 class _ShapesSlicingState(_LayerSlicingState):
     layer: Shapes
+
+    def _update_slice_response(self, response: _ShapesSliceRequest) -> None:
+        # Resolve the world plane with the current transform and live shapes.
+        # Neither the transform nor any geometry is captured by the worker.
+        self._slice_input = response.slice_input
+        self.set_view_slice()
 
     def _set_view_slice(self):
         self.layer._set_view_slice()

@@ -51,8 +51,8 @@ class _AsyncSliceable(Protocol):
     layers while async slicing is being developed.
     """
 
-    def _make_slice_request(self, dims: Dims) -> _SliceRequest:
-        """Makes a callable slice request that returns a response.
+    def _make_slice_request(self, dims: Dims) -> _SliceRequest | None:
+        """Make a slice request or return None for a synchronous transition.
 
         This method should run quickly, as it is expected to run on the main thread.
         Slower parts of slicing should be moved into the callable request, which can
@@ -269,6 +269,9 @@ class _LayerSlicer:
                     weak_layer = weakref.ref(layer)
                     if weak_layer not in tasks:
                         request = state._make_slice_request(dims)
+                        if request is None:
+                            sync_layers.append(layer)
+                            continue
                         tasks[weak_layer] = _SliceTask(weak_layer, request)
                 else:
                     # Even hidden layers need the new sync slice input so a
