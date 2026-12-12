@@ -17,6 +17,7 @@ from napari.layers import Shapes
 from napari.layers.base._base_constants import ActionType
 from napari.layers.utils._text_constants import Anchor
 from napari.layers.utils.color_encoding import ConstantColorEncoding
+from napari.settings import get_settings
 from napari.utils._test_utils import (
     validate_all_params_in_docstring,
     validate_kwargs_sorted,
@@ -2288,6 +2289,30 @@ def test_z_index():
     new_z_indices = [2, 3]
     with pytest.raises(ValueError, match='does not match number of shapes'):
         layer.z_index = new_z_indices
+
+
+@pytest.mark.parametrize('async_', [False, True])
+def test_style_updates_keep_displayed_slice(monkeypatch, async_):
+    """Redraw the installed mesh even when another plane has been requested."""
+    square = np.array([[0, 0, 0], [0, 0, 4], [0, 4, 4], [0, 4, 0]])
+    layer = Shapes([square, square + [1, 0, 0]], shape_type='rectangle')
+    layer.selected_data = {0}
+    monkeypatch.setattr(get_settings().experimental, 'async_', async_)
+    layer._slicing_state.set_slice_input_from_dims(
+        Dims(ndim=3, point=(1, 0, 0)), force=True
+    )
+    reloads = Mock()
+    layer.events.reload.connect(reloads)
+    with patch.object(
+        layer, 'set_view_slice', wraps=layer.set_view_slice
+    ) as update:
+        layer.edge_width = 3
+        layer.z_index = [1, 0]
+        layer.move_to_back()
+        layer.move_to_front()
+    update.assert_not_called()
+    reloads.assert_not_called()
+    np.testing.assert_array_equal(layer._view_indices, [0])
 
 
 def test_move_to_front():

@@ -895,6 +895,8 @@ class Shapes(Layer):
             with self._data_view.batched_updates():
                 for i in self.selected_data:
                     self._data_view.update_edge_width(i, edge_width)
+            if self.selected_data:
+                self._clear_shape_hover()
         self.events.edge_width()
 
     @property
@@ -1216,6 +1218,8 @@ class Shapes(Layer):
         with self._data_view.batched_updates():
             for i, width in enumerate(widths):
                 self._data_view.update_edge_width(i, width)
+        self._clear_shape_hover()
+        self.events.edge_width()
 
     @property
     def z_index(self):
@@ -1243,7 +1247,29 @@ class Shapes(Layer):
         else:
             z_indices = [z_index for _ in range(self.nshapes)]
 
-        self._data_view.update_z_indices(range(self.nshapes), z_indices)
+        self._update_z_indices(range(self.nshapes), z_indices)
+
+    def _update_z_indices(
+        self, indices: Iterable[int], z_indices: int | Iterable[int]
+    ) -> None:
+        self._data_view.update_z_indices(indices, z_indices)
+        if self._refresh_blocked:
+            return
+        self._clear_shape_hover()
+        # The mesh is already in draw order. A full refresh could request
+        # another slice instead of redrawing the one being edited.
+        self._refresh_sync(data_displayed=True, thumbnail=True)
+
+    def _clear_shape_hover(self) -> None:
+        """Drop a stale hit after a width or stacking change, preserving handles and drags."""
+        if (
+            self._moving_value[0] is None
+            and self._value is not None
+            and self._value[0] is not None
+            and self._value[1] is None
+        ):
+            self._value = (None, None)
+            self._set_highlight()
 
     @property
     def selected_data(self) -> Selection[int]:
@@ -3246,16 +3272,14 @@ class Shapes(Layer):
         if len(self.selected_data) == 0:
             return
         new_z_index = max(self._data_view._z_index) + 1
-        self._data_view.update_z_indices(self.selected_data, new_z_index)
-        self.refresh(extent=False, highlight=False)
+        self._update_z_indices(self.selected_data, new_z_index)
 
     def move_to_back(self) -> None:
         """Moves selected objects to be displayed behind all others."""
         if len(self.selected_data) == 0:
             return
         new_z_index = min(self._data_view._z_index) - 1
-        self._data_view.update_z_indices(self.selected_data, new_z_index)
-        self.refresh(extent=False, highlight=False)
+        self._update_z_indices(self.selected_data, new_z_index)
 
     def _copy_data(self) -> None:
         """Copy selected shapes to clipboard."""
