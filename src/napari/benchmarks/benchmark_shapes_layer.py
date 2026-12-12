@@ -325,6 +325,34 @@ class Shapes3DSuite:
         return self.data
 
 
+class ShapesSliceSuite:
+    """Time plane changes on a fixed mesh, excluding thumbnail updates."""
+
+    param_names = ['layout']
+    params = [('interleaved', 'grouped', 'shuffled_z')]
+
+    def setup(self, layout):
+        n = 2_000
+        data = np.tile([[0, 0, 0], [0, 0, 2], [0, 2, 2], [0, 2, 0]], (n, 1, 1))
+        planes = np.arange(n) % 2
+        if layout != 'interleaved':
+            planes.sort()
+        data[:, :, 0] = planes[:, None]
+        z_index = (
+            np.random.default_rng(0).permutation(n).tolist()
+            if layout == 'shuffled_z'
+            else 0
+        )
+        self.view = Shapes(
+            data, shape_type='rectangle', z_index=z_index
+        )._data_view
+        self.view.slice_key = (0,)
+
+    def time_change_plane(self, _layout):
+        self.view.slice_key = (1,)
+        self.view.slice_key = (0,)
+
+
 class ShapesInteractionSuite:
     """Benchmarks for interacting with the Shapes layer with 2D data"""
 

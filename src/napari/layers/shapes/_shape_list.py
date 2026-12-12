@@ -3,7 +3,7 @@ from collections.abc import Generator, Iterable, Sequence
 from contextlib import contextmanager
 from functools import cached_property, wraps
 from itertools import repeat
-from typing import Literal, TypedDict
+from typing import Literal, NamedTuple, TypedDict
 
 import numpy as np
 import numpy.typing as npt
@@ -79,6 +79,14 @@ class MeshArrayDict(TypedDict):
         IndexArray  # offset of triangles and mesh vertices for each shape
     )
     mesh_vertices_index: IndexArray  # offset of mesh vertices for each shape
+
+
+class _SliceMetadata(NamedTuple):
+    """Rounded hidden bounds and used row counts in layer order."""
+
+    keys: np.ndarray[tuple[int, Literal[2], int], np.dtype[np.int64]]
+    triangle_counts: IndexArray
+    vertex_counts: IndexArray
 
 
 _SizeInformation = tuple[int, int, int, int, int]
@@ -498,6 +506,13 @@ class ShapeList:
         offsets = starts - (ends - counts)
         return np.arange(ends[-1]) + np.repeat(offsets, counts)
 
+    @staticmethod
+    def _gather(source: np.ndarray, rows: np.ndarray | slice) -> np.ndarray:
+        """Keep adjacent rows as a view and copy scattered rows with take."""
+        if isinstance(rows, slice):
+            return source[rows]
+        return source.take(rows, axis=0)
+
     def _mesh_triangles_slice_available(self, shape_index: int) -> slice:
         """Return the available slice of mesh triangles for a given shape index."""
         start = self._mesh.triangles_index[shape_index]
@@ -605,6 +620,23 @@ class ShapeList:
         """(N, 2, P) array: slice key for each shape."""
         return np.array([s.slice_key for s in self.shapes])
 
+    @cached_property
+    def _slice_metadata(self) -> _SliceMetadata:
+        """Reuse across slice changes, including when no shapes are visible."""
+        return _SliceMetadata(
+            self.slice_keys,
+            np.fromiter(
+                (s.triangles_count for s in self.shapes),
+                dtype=IndexDtype,
+                count=len(self.shapes),
+            ),
+            np.fromiter(
+                (len(s.data_displayed) for s in self.shapes),
+                dtype=IndexDtype,
+                count=len(self.shapes),
+            ),
+        )
+
     @property
     def shape_types(self) -> list[str]:
         """list of str: shape types for each shape."""
@@ -675,20 +707,18 @@ class ShapeList:
         slice_key = np.asarray(slice_key, dtype=float)
         if not np.array_equal(self._slice_key, slice_key):
             self._slice_key = slice_key
-            self._clear_cache()
+            self._clear_view_cache()
             self._update_displayed()
 
     def _update_displayed_triangles(self, draw_order: IndexArray) -> None:
         """Use the same rows for drawing, coloring and 3D picking."""
         mesh = self._mesh
-        counts = np.fromiter(
-            (self.shapes[i].triangles_count for i in draw_order),
-            dtype=IndexDtype,
-            count=len(draw_order),
-        )
+        counts = self._slice_metadata.triangle_counts[draw_order]
         rows = self._active_rows(mesh.triangles_index[draw_order], counts)
-        mesh.displayed_triangles = mesh.triangles[rows]
-        mesh.displayed_triangles_colors = mesh.triangles_colors[rows]
+        mesh.displayed_triangles = self._gather(mesh.triangles, rows)
+        mesh.displayed_triangles_colors = self._gather(
+            mesh.triangles_colors, rows
+        )
         mesh.displayed_triangles_to_shape_index = np.repeat(draw_order, counts)
 
     def _update_displayed(self) -> None:
@@ -704,18 +734,20 @@ class ShapeList:
             self.__update_displayed_called += 1
             return
 
-        # The list slice key is repeated to check against both the min and
-        # max values stored in the shapes slice key.
-        slice_key = np.array([self.slice_key, self.slice_key])
-
-        # Slice key must exactly match mins and maxs of shape as then the
-        # shape is entirely contained within the current slice.
-        if len(self.shapes) > 0:
-            self._displayed = np.all(
-                np.abs(self.slice_keys - slice_key) < 0.5, axis=(1, 2)
+        # Both rounded endpoints must be strictly within half a slice.
+        keys = self._slice_metadata.keys
+        if not self.shapes:
+            self._displayed = np.empty(0, dtype=bool)
+        elif keys.shape[2] == 1 and self._slice_key.shape == (1,):
+            # Avoid a reduction per shape for the common single hidden axis.
+            z = self._slice_key[0]
+            self._displayed = (np.abs(keys[:, 0, 0] - z) < 0.5) & (
+                np.abs(keys[:, 1, 0] - z) < 0.5
             )
         else:
-            self._displayed = np.empty(0, dtype=bool)
+            self._displayed = np.all(
+                np.abs(keys - self._slice_key) < 0.5, axis=(1, 2)
+            )
 
         # Filter shapes before expanding them into triangle rows. The packed
         # mesh is in layer order, which can differ from the drawing order.
@@ -726,14 +758,10 @@ class ShapeList:
         visible = np.flatnonzero(self._displayed).astype(
             IndexDtype, copy=False
         )
-        counts = np.fromiter(
-            (len(self.shapes[i].data_displayed) for i in visible),
-            dtype=IndexDtype,
-            count=len(visible),
-        )
+        counts = self._slice_metadata.vertex_counts[visible]
         self.displayed_index = self._vertices_index[visible]
         rows = self._active_rows(self.displayed_index, counts)
-        self.displayed_vertices = self._vertices[rows]
+        self.displayed_vertices = self._gather(self._vertices, rows)
         self.displayed_vertices_to_shape_num = np.repeat(visible, counts)
 
     def add(
@@ -909,10 +937,10 @@ class ShapeList:
             self._mesh.triangles_colors, color_array, axis=0
         )
 
+        self._clear_cache()
         if z_refresh:
             # Set z_order
             self._update_z_order()
-        self._clear_cache()
 
     def _extend_meshes(
         self, face_colors, edge_colors, arrays: MeshArrayDict
@@ -1032,14 +1060,15 @@ class ShapeList:
         # Update list of shapes
         self.shapes.extend(shapes)
 
+        self._clear_cache()
         if z_refresh:
             # Set z_order
             self._update_z_order()
-        self._clear_cache()
 
     @_batch_dec
     def remove_all(self) -> None:
         """Removes all shapes"""
+        self._clear_cache()
         self.shapes = []
         self._vertices = np.empty((0, self.ndisplay))  # pyrefly: ignore [bad-assignment]
         self._vertices_index = np.zeros(1, dtype=IndexDtype)
@@ -1287,6 +1316,17 @@ class ShapeList:
             faces and to update the underlying shape vertices
         """
         shape = self.shapes[index]
+        # Refresh the edited row before either the in-place or growth path.
+        self._clear_view_cache()
+        if face and '_slice_metadata' in self.__dict__:
+            metadata = self._slice_metadata
+            if metadata.keys.shape[1:] != shape.slice_key.shape:
+                del self._slice_metadata
+            else:
+                metadata.keys[index] = shape.slice_key
+                metadata.triangle_counts[index] = shape.triangles_count
+                metadata.vertex_counts[index] = len(shape.data_displayed)
+
         if edge and face:
             shape_slice = self._mesh_vertices_slice_available(index)
             current_range = shape_slice.stop - shape_slice.start
@@ -1351,7 +1391,6 @@ class ShapeList:
             indices = self._vertices_slice(index)
             self._vertices[indices] = shape.data_displayed
             self._update_displayed()
-        self._clear_cache()
 
     @_batch_dec
     def _update_z_order(self) -> None:
@@ -1507,6 +1546,7 @@ class ShapeList:
         if update:
             self._update_displayed()
 
+    @_batch_dec
     def update_dims_order(self, dims_order) -> None:
         """Updates dimensions order for all shapes.
 
@@ -1515,6 +1555,7 @@ class ShapeList:
         dims_order : (D,) list
             Order that the dimensions are rendered in.
         """
+        self._clear_cache()
         for index in range(len(self.shapes)):
             if self.shapes[index].dims_order != dims_order:
                 shape = self.shapes[index]
@@ -1627,7 +1668,6 @@ class ShapeList:
         """
         self.shapes[index].transform(transform)
         self.update(index)
-        self._clear_cache()
 
     def outline(
         self, indices: int | Sequence[int]
@@ -1813,7 +1853,8 @@ class ShapeList:
         # This key is a real-valued data coordinate while a shape's is whole
         # slices, so match `_update_displayed`'s half-slice tolerance where the
         # shape does not span, and keep exact containment where it does.
-        lower, upper = self.slice_keys[:, 0], self.slice_keys[:, 1]
+        keys = self._slice_metadata.keys
+        lower, upper = keys[:, 0], keys[:, 1]
         visible = np.all(
             np.where(
                 lower == upper,
@@ -2106,6 +2147,11 @@ class ShapeList:
         return colors
 
     def _clear_cache(self) -> None:
+        """Discard per-shape metadata when the list or display layout changes."""
+        self.__dict__.pop('_slice_metadata', None)
+        self._clear_view_cache()
+
+    def _clear_view_cache(self) -> None:
         self.__dict__.pop('_bounding_boxes', None)
         self.__dict__.pop('_visible_shapes', None)
         self.__dict__.pop('_visible_shapes_indices', None)

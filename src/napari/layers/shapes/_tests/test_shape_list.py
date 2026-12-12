@@ -4,6 +4,7 @@ import pytest
 
 from napari.layers.shapes._shape_list import ShapeList
 from napari.layers.shapes._shapes_models import Path, Polygon, Rectangle
+from napari.layers.shapes.shape_types import IndexDtype
 
 
 @pytest.fixture
@@ -246,6 +247,7 @@ def test_visible_shapes_spanning_slices_are_not_widened():
 
     shape_list.slice_key = (1,)
     assert len(shape_list._visible_shapes) == 1
+    assert not shape_list._displayed.any()
 
 
 def test_visible_shapes_4d():
@@ -301,6 +303,17 @@ def test_visible_shapes_4d():
     visible_shapes = [v[1] for v in visible]
     assert shape2 in visible_shapes
     assert shape3 in visible_shapes
+    _assert_displayed_mesh(shape_list, [1])
+
+    # Swap the hidden axes, then expose one of them in 3D.
+    with shape_list.batched_updates():
+        shape_list.update_dims_order((1, 0, 2, 3))
+        shape_list.slice_key = (1, 0)
+    _assert_displayed_mesh(shape_list, [1])
+    with shape_list.batched_updates():
+        shape_list.ndisplay = 3
+        shape_list.slice_key = (0,)
+    _assert_displayed_mesh(shape_list, [0])
 
 
 def test_remove_shape(shape_li):
@@ -445,6 +458,10 @@ def test_multi_layer_data(shape_li_3d):
 def _assert_displayed_mesh(shape_list, draw_order):
     """Compare the displayed mesh with each shape's own triangulation."""
     mesh = shape_list._mesh
+    visible = sorted(draw_order)
+    mask = np.zeros(len(shape_list.shapes), dtype=bool)
+    mask[visible] = True
+    npt.assert_array_equal(shape_list._displayed, mask, strict=True)
     shapes = [shape_list.shapes[i] for i in draw_order]
     corners = np.concatenate([s._all_triangles() for s in shapes])
     # Packed vertices may have been stored as float32 before a reallocation.
@@ -453,7 +470,11 @@ def _assert_displayed_mesh(shape_list, draw_order):
     )
     npt.assert_array_equal(
         mesh.displayed_triangles_to_shape_index,
-        np.repeat(draw_order, [s.triangles_count for s in shapes]),
+        np.repeat(
+            np.array(draw_order, dtype=IndexDtype),
+            [s.triangles_count for s in shapes],
+        ),
+        strict=True,
     )
     colors = []
     for i in draw_order:
@@ -461,6 +482,22 @@ def _assert_displayed_mesh(shape_list, draw_order):
         colors.extend([shape_list.face_color[i]] * shape.face_triangles_count)
         colors.extend([shape_list.edge_color[i]] * shape.edge_triangles_count)
     npt.assert_array_equal(mesh.displayed_triangles_colors, colors)
+    assert mesh.displayed_triangles.dtype == mesh.triangles.dtype
+    assert mesh.displayed_triangles_colors.dtype == mesh.triangles_colors.dtype
+
+    # Editing handles always follow layer order.
+    vertices = [shape_list.shapes[i].data_displayed for i in visible]
+    npt.assert_array_equal(
+        shape_list.displayed_vertices, np.concatenate(vertices)
+    )
+    assert shape_list.displayed_vertices.dtype == shape_list._vertices.dtype
+    npt.assert_array_equal(
+        shape_list.displayed_vertices_to_shape_num,
+        np.repeat(
+            np.array(visible, dtype=IndexDtype), [len(v) for v in vertices]
+        ),
+        strict=True,
+    )
 
 
 @pytest.mark.parametrize(('plane', 'order'), [(0, [2, 0]), (1, [1, 3])])
@@ -491,15 +528,60 @@ def test_displayed_mesh_after_shrink(shape_li):
 
     shape_li.update_z_indices(range(4), [3, 0, 2, 1])
     _assert_displayed_mesh(shape_li, [1, 3, 2, 0])
-    # Editing handles always follow layer order.
-    vertices = [s.data_displayed for s in shape_li.shapes]
-    npt.assert_array_equal(
-        shape_li.displayed_vertices, np.concatenate(vertices)
+
+
+def test_slice_metadata_after_edit(shape_li_3d):
+    shapes = shape_li_3d
+    shapes.slice_key = (-0.4,)
+    shapes.update_z_index(1, 1)
+    metadata = shapes._slice_metadata
+    _assert_displayed_mesh(shapes, [0, 2])
+
+    # Move a hidden rectangle into view, leaving padding before shape 2.
+    triangle = np.array([[0.2, 2, 2], [0.2, 2, 4], [0.2, 4, 2]])
+    shapes.edit(1, triangle, new_type=Polygon)
+    _assert_displayed_mesh(shapes, [0, 2, 1])
+    assert shapes.inside((2.5, 2.5)) == 1
+
+    # Grow past the original allocation and move back to the other plane.
+    pentagon = np.array(
+        [[1, 2, 2], [1, 2, 4], [1, 3, 5], [1, 4, 4], [1, 4, 2]]
     )
-    npt.assert_array_equal(
-        shape_li.displayed_vertices_to_shape_num,
-        np.repeat(range(4), [len(v) for v in vertices]),
-    )
+    shapes.edit(1, pentagon)
+    _assert_displayed_mesh(shapes, [0, 2])
+    assert shapes.inside((2.5, 2.5)) == 0
+    shapes.slice_key = (1,)
+    _assert_displayed_mesh(shapes, [3, 1])
+    assert shapes._slice_metadata is metadata
+
+
+def test_slice_metadata_after_structural_changes(shape_li_3d):
+    shapes = shape_li_3d
+    shapes.slice_key = (1,)
+    first, second = shapes.shapes[:2]
+    shapes.add(Rectangle(second.data + [0, 20, 20]))
+    _assert_displayed_mesh(shapes, [1, 3, 4])
+    shapes.remove_multiple([4, 0])
+    _assert_displayed_mesh(shapes, [0, 2])
+    npt.assert_array_equal(shapes._visible_shapes_indices, [0, 2])
+    shapes.remove_all()
+    assert not shapes._displayed.size
+    assert not shapes._visible_shapes_indices.size
+    shapes.add([second, first])
+    _assert_displayed_mesh(shapes, [0])
+    shapes.slice_key = (0,)
+    _assert_displayed_mesh(shapes, [1])
+
+
+def test_edit_changes_hidden_dimensions():
+    square = np.array([[0, 0], [0, 2], [2, 2], [2, 0]])
+    shapes = ShapeList([Rectangle(square)])
+    with shapes.batched_updates():
+        shapes.edit(0, np.column_stack((np.ones(4), square)))
+        shapes.slice_key = (0,)
+    assert not shapes._displayed.any()
+    shapes.slice_key = (1,)
+    _assert_displayed_mesh(shapes, [0])
 
 
 def test_inside_3d_with_reversed_z_order():
