@@ -200,6 +200,27 @@ def test_shape_list_outline_two_shapes():
     assert np.any(triangles == 16)
 
 
+def test_path_outlines_after_edits():
+    """Selection outlines should still match the drawn edges after edits."""
+    data = np.array([[0, 0], [0, 4], [4, 4], [4, 8]])
+    shapes = ShapeList([Path(data[:2]), Path(data + 10)])
+    shapes.add(Path(data + 20))
+    shapes.edit(0, data)
+    shapes.remove(1)
+    shapes.shift(1, np.array([1, 2]))
+
+    centers, offsets, triangles = shapes.outline([0, 1])
+    mesh = shapes._mesh
+    for width in (2, 0.5):
+        shapes.update_edge_width(0, width)
+        shapes.update_edge_width(1, width)
+        npt.assert_allclose(
+            mesh.vertices[mesh.displayed_triangles],
+            (centers + width * offsets)[triangles],
+            rtol=1e-6,
+        )
+
+
 def test_nD_shapes():
     """Test adding shapes to ShapeList."""
     np.random.seed(0)

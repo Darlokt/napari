@@ -45,13 +45,7 @@ class MeshArrayDict(TypedDict):
     vertices : CoordinateArray
         array of shape vertices
     mesh_vertices : CoordinateArray
-        array of face triangulation vertices.
-    mesh_vertices_centers : CoordinateArray
-        array of face triangulation vertices centers.
-        It is required for update of edges triangulation.
-    mesh_vertices_offsets : CoordinateArray
-        array of face triangulation vertices offsets.
-        It is required for update of edges triangulation.
+        Face and edge vertices with the edge width applied.
     mesh_triangles : TriangleArray
         array of triangles in mesh.
     mesh_triangles_colors : ShapeColorArray
@@ -68,9 +62,6 @@ class MeshArrayDict(TypedDict):
     vertices: CoordinateArray  # vertices of shapes
 
     mesh_vertices: CoordinateArray
-    mesh_vertices_centers: CoordinateArray
-    mesh_vertices_offsets: CoordinateArray
-
     mesh_triangles: TriangleArray
     mesh_triangles_colors: ShapeColorArray
 
@@ -217,12 +208,6 @@ def _preallocate_arrays(
     vertices = np.empty((n_vertices, dim), dtype=CoordinateDtype)
 
     mesh_vertices = np.empty((n_mesh_vertices, dim), dtype=CoordinateDtype)
-    mesh_vertices_centers = np.empty(
-        (n_mesh_vertices, dim), dtype=CoordinateDtype
-    )
-    mesh_vertices_offsets = np.empty(
-        (n_mesh_vertices, dim), dtype=CoordinateDtype
-    )
 
     total_triangles = n_face_tri + n_edge_tri
     mesh_triangles = np.empty((total_triangles, 3), dtype=TriangleDtype)
@@ -234,8 +219,6 @@ def _preallocate_arrays(
         'z_index': z_index,
         'vertices': vertices,  # pyrefly: ignore [bad-assignment]
         'mesh_vertices': mesh_vertices,  # pyrefly: ignore [bad-assignment]
-        'mesh_vertices_centers': mesh_vertices_centers,  # pyrefly: ignore [bad-assignment]
-        'mesh_vertices_offsets': mesh_vertices_offsets,  # pyrefly: ignore [bad-assignment]
         'mesh_triangles': mesh_triangles,  # pyrefly: ignore [bad-assignment]
         'mesh_triangles_colors': mesh_triangles_colors,  # pyrefly: ignore [bad-assignment]
         'vertices_index': vertices_index,
@@ -275,8 +258,6 @@ def _fill_arrays(
     vertices = arrays['vertices']
     # index = arrays['index']
     mesh_vertices = arrays['mesh_vertices']
-    mesh_vertices_centers = arrays['mesh_vertices_centers']
-    mesh_vertices_offsets = arrays['mesh_vertices_offsets']
 
     mesh_triangles = arrays['mesh_triangles']
     mesh_triangles_colors = arrays['mesh_triangles_colors']
@@ -318,10 +299,6 @@ def _fill_arrays(
         )
 
         mesh_vertices[face_vertices_slice] = face_vertices
-        mesh_vertices_centers[face_vertices_slice] = face_vertices
-        mesh_vertices_offsets[face_vertices_slice] = (
-            0  # no shift for face vertices
-        )
 
         # Store face triangles
         face_triangles = (
@@ -341,20 +318,13 @@ def _fill_arrays(
         triangles_offset += n_face_triangles
 
         # Add edges to mesh
-
-        # Calculate edge vertices
-        edge_vertices = shape._edge_vertices
-        edge_offsets = shape._edge_offsets
-        n_edge_vertices = len(edge_vertices)
-
-        # Store edge vertices
-        curr_vertices = edge_vertices + shape.edge_width * edge_offsets
+        n_edge_vertices = len(shape._edge_vertices)
         edge_vertices_slice = slice(
             mesh_vertices_offset, mesh_vertices_offset + n_edge_vertices
         )
-        mesh_vertices[edge_vertices_slice] = curr_vertices
-        mesh_vertices_centers[edge_vertices_slice] = edge_vertices
-        mesh_vertices_offsets[edge_vertices_slice] = edge_offsets
+        mesh_vertices[edge_vertices_slice] = (
+            shape._edge_vertices + shape.edge_width * shape._edge_offsets
+        )
 
         # Store edge triangles
         edge_triangles = (
@@ -971,14 +941,6 @@ class ShapeList:
             axis=0,
         )
         self._mesh.vertices = np.append(self._mesh.vertices, vertices, axis=0)
-        vertices = shape._face_vertices
-        self._mesh.vertices_centers = np.append(
-            self._mesh.vertices_centers, vertices, axis=0
-        )
-        vertices = np.zeros(shape._face_vertices.shape)
-        self._mesh.vertices_offsets = np.append(
-            self._mesh.vertices_offsets, vertices, axis=0
-        )
 
         triangles = shape._face_triangles + m
         self._mesh.triangles_index = np.append(
@@ -1000,14 +962,6 @@ class ShapeList:
             shape._edge_vertices + shape.edge_width * shape._edge_offsets
         )
         self._mesh.vertices = np.append(self._mesh.vertices, vertices, axis=0)
-        vertices = shape._edge_vertices
-        self._mesh.vertices_centers = np.append(
-            self._mesh.vertices_centers, vertices, axis=0
-        )
-        vertices = shape._edge_offsets
-        self._mesh.vertices_offsets = np.append(
-            self._mesh.vertices_offsets, vertices, axis=0
-        )
 
         triangles = shape._edge_triangles + m
         self._mesh.triangles = np.append(
@@ -1041,8 +995,6 @@ class ShapeList:
         vertices = arrays['vertices']
 
         mesh_vertices = arrays['mesh_vertices']
-        mesh_vertices_centers = arrays['mesh_vertices_centers']
-        mesh_vertices_offsets = arrays['mesh_vertices_offsets']
 
         mesh_triangles = arrays['mesh_triangles']
         mesh_triangles_colors = arrays['mesh_triangles_colors']
@@ -1061,12 +1013,6 @@ class ShapeList:
         )
 
         self._mesh.vertices = np.vstack((self._mesh.vertices, mesh_vertices))
-        self._mesh.vertices_centers = np.vstack(
-            (self._mesh.vertices_centers, mesh_vertices_centers)
-        )
-        self._mesh.vertices_offsets = np.vstack(
-            (self._mesh.vertices_offsets, mesh_vertices_offsets)
-        )
         self._mesh.vertices_index = np.append(
             self._mesh.vertices_index, mesh_vertices_index, axis=0
         )
@@ -1338,12 +1284,6 @@ class ShapeList:
         self._mesh.vertices = np.delete(
             self._mesh.vertices, mesh_vert_indices_to_del, axis=0
         )
-        self._mesh.vertices_centers = np.delete(
-            self._mesh.vertices_centers, mesh_vert_indices_to_del, axis=0
-        )
-        self._mesh.vertices_offsets = np.delete(
-            self._mesh.vertices_offsets, mesh_vert_indices_to_del, axis=0
-        )
 
         mesh_vert_counts = np.diff(self._mesh.vertices_index)
         new_mesh_vert_counts = np.delete(mesh_vert_counts, indices)
@@ -1427,25 +1367,6 @@ class ShapeList:
                         self._mesh.vertices[shape_slice.stop :],
                     ]
                 )
-                self._mesh.vertices_centers = np.concatenate(
-                    [
-                        self._mesh.vertices_centers[: shape_slice.start],
-                        shape._face_vertices,
-                        shape._edge_vertices,
-                        self._mesh.vertices_centers[shape_slice.stop :],
-                    ]
-                )
-                self._mesh.vertices_offsets = np.concatenate(
-                    [
-                        self._mesh.vertices_offsets[: shape_slice.start],
-                        np.zeros(
-                            shape._face_vertices.shape,
-                            dtype=shape._face_vertices.dtype,
-                        ),
-                        shape._edge_offsets,
-                        self._mesh.vertices_offsets[shape_slice.stop :],
-                    ]
-                )
                 diff = shape.vertices_count - current_range
                 self._mesh.vertices_index[index + 1 :] += diff
                 return
@@ -1454,22 +1375,17 @@ class ShapeList:
                     shape_slice.start + shape.vertices_count, shape_slice.stop
                 )
                 self._mesh.vertices[zeros_slice] = 0
-                self._mesh.vertices_centers[zeros_slice] = 0
-                self._mesh.vertices_offsets[zeros_slice] = 0
 
         if edge:
             indices = self._mesh_vertices_edge_slice(index)
             self._mesh.vertices[indices] = (
                 shape._edge_vertices + shape.edge_width * shape._edge_offsets
             )
-            self._mesh.vertices_centers[indices] = shape._edge_vertices
-            self._mesh.vertices_offsets[indices] = shape._edge_offsets
             self._update_displayed()
 
         if face:
             indices = self._mesh_vertices_face_slice(index)
             self._mesh.vertices[indices] = shape._face_vertices
-            self._mesh.vertices_centers[indices] = shape._face_vertices
             indices = self._vertices_slice(index)
             self._vertices[indices] = shape.data_displayed
             self._update_displayed()
