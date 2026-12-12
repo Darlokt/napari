@@ -1,6 +1,7 @@
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 
 from napari._vispy.layers.shapes import VispyShapesLayer
 from napari._vispy.utils.qt_font import FontInfo
@@ -51,6 +52,44 @@ def test_direct_width_and_stacking_update_visual():
         layer._data_view._mesh.displayed_triangles_colors,
     )
     assert not np.array_equal(layer.thumbnail, old_thumbnail)
+
+
+@pytest.mark.parametrize('attribute', ['face_color', 'edge_color'])
+@pytest.mark.parametrize('color', ['red', 'group', 'score'])
+def test_color_assignment_updates_visual_once(attribute, color):
+    """Assigning one color should leave the other mapping alone."""
+    layer = Shapes(
+        [SQUARE, SQUARE + 4],
+        shape_type='rectangle',
+        properties={
+            'initial': ['a', 'a'],
+            'group': ['a', 'b'],
+            'score': [0.25, 0.75],
+        },
+        face_color='initial',
+        face_color_cycle=['blue', 'green'],
+        edge_color='initial',
+        edge_color_cycle=['blue', 'green'],
+    )
+    visual = VispyShapesLayer(layer, font_info=FontInfo())
+    mesh = visual.node.shape_faces
+    other = 'edge_color' if attribute == 'face_color' else 'face_color'
+    other_colors = getattr(layer, other).copy()
+    old_colors = mesh.mesh_data.get_face_colors().copy()
+    events = []
+    layer.events.face_color.connect(events.append)
+    layer.events.edge_color.connect(events.append)
+    layer.events.thumbnail.connect(events.append)
+    with patch.object(mesh, 'set_data', wraps=mesh.set_data) as redraw:
+        setattr(layer, attribute, color)
+    assert [event.type for event in events] == [attribute, 'thumbnail']
+    redraw.assert_called_once()
+    np.testing.assert_array_equal(getattr(layer, other), other_colors)
+    assert not np.array_equal(mesh.mesh_data.get_face_colors(), old_colors)
+    np.testing.assert_array_equal(
+        mesh.mesh_data.get_face_colors(),
+        layer._data_view._mesh.displayed_triangles_colors,
+    )
 
 
 def test_empty_shape_faces_are_hidden_until_data_is_added():

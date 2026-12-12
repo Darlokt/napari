@@ -1354,8 +1354,7 @@ class Shapes(Layer):
             else:
                 setattr(self, f'_{attribute}_color_mode', ColorMode.CYCLE)
             setattr(self, f'_{attribute}_color_property', color)
-            self.refresh_colors(update_color_mapping=True)
-
+            colors = self._map_color(attribute, update_color_mapping=True)
         else:
             if self.nshapes > 0:
                 transformed_color = transform_color_with_defaults(
@@ -1370,11 +1369,10 @@ class Shapes(Layer):
             else:
                 colors = np.empty((0, 4))
 
-            setattr(self._data_view, f'{attribute}_color', colors)
             setattr(self, f'_{attribute}_color_mode', ColorMode.DIRECT)
 
-            color_event = getattr(self.events, f'{attribute}_color')
-            color_event()
+        # The property setter emits the event once the mesh is up to date.
+        setattr(self._data_view, f'{attribute}_color', colors)
 
     def refresh_colors(self, update_color_mapping: bool = False):
         """Calculate and update face and edge colors if using a cycle or color map
