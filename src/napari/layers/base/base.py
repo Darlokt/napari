@@ -1394,6 +1394,13 @@ class Layer(KeymapProvider, MousemapProvider, ABC, metaclass=PostInit):
 
     @thumbnail.setter
     def thumbnail(self, thumbnail: npt.NDArray) -> None:
+        self._thumbnail = self._prepare_thumbnail(thumbnail)
+        self.events.thumbnail()
+
+    def _prepare_thumbnail(
+        self, thumbnail: npt.NDArray
+    ) -> npt.NDArray[np.uint8]:
+        """Pad and composite the thumbnail before publishing it."""
         if 0 in thumbnail.shape:
             thumbnail = np.zeros(self._thumbnail_shape, dtype=np.uint8)
         if thumbnail.dtype != np.uint8:
@@ -1411,8 +1418,7 @@ class Layer(KeymapProvider, MousemapProvider, ABC, metaclass=PostInit):
         f_source = 1 - f_dest
         thumbnail = thumbnail * f_dest + background * f_source
 
-        self._thumbnail = thumbnail.astype(np.uint8)
-        self.events.thumbnail()
+        return thumbnail.astype(np.uint8)
 
     @property
     def ndim(self) -> int:

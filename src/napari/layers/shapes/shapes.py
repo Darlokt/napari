@@ -2941,11 +2941,10 @@ class Shapes(Layer):
         """Update thumbnail with current shapes and colors."""
         previous = self._thumbnail_cache
         self._thumbnail_cache = None
-        # Set the thumbnail to black, opacity 1
-        colormapped = np.zeros(self._thumbnail_shape)
-        colormapped[..., 3] = 1
-        # if the shapes layer is empty, don't update, just leave it black
         if self.nshapes == 0:
+            # Empty layers have an opaque black thumbnail.
+            colormapped = np.zeros(self._thumbnail_shape)
+            colormapped[..., 3] = 1
             self.thumbnail = colormapped
         # don't update the thumbnail if dragging a shape
         elif self._is_moving is False and self._allow_thumbnail_update is True:
@@ -2971,9 +2970,10 @@ class Shapes(Layer):
                 key = self._thumbnail_inputs(offset, zoom_factor)
                 if previous is not None and key == previous[0]:
                     self._thumbnail_cache = previous
-                    # Keep the normal conversion and notification, including
-                    # when a callback has modified the public thumbnail.
-                    self.thumbnail = previous[1]
+                    # Keep an independent copy. Observers can modify the
+                    # public thumbnail in place during the notification.
+                    self._thumbnail = previous[1].copy()
+                    self.events.thumbnail()
                     return
             colormapped = self._data_view.to_colors(
                 colors_shape=self._thumbnail_shape[:2],
@@ -2982,9 +2982,12 @@ class Shapes(Layer):
                 max_shapes=self._max_shapes_thumbnail,
             )
 
-            if key is not None:
-                self._thumbnail_cache = (key, colormapped)
-            self.thumbnail = colormapped
+            if key is None:
+                self.thumbnail = colormapped
+            else:
+                self._thumbnail = self._prepare_thumbnail(colormapped)
+                self._thumbnail_cache = (key, self._thumbnail.copy())
+                self.events.thumbnail()
 
     def remove(self, indices: list[int]) -> None:
         """Remove any shapes at the given indices.

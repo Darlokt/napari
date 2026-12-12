@@ -1816,3 +1816,100 @@ def test_static_shapes_units_and_forced_update(static_shapes, monkeypatch):
     _navigate(viewer, 2)
     np.testing.assert_array_equal(visual.node.transform.matrix, matrix)
     assert layer._slice_input.world_units == viewer.dims.units
+
+
+def test_static_shapes_skip_unchanged_inputs(static_shapes, monkeypatch):
+    from napari._vispy.layers.base import _MeshSnapshot
+
+    viewer, _, layer, visual = static_shapes
+
+    def unexpected(*args, **kwargs):
+        pytest.fail('Recomputed an unchanged static Shapes input')
+
+    monkeypatch.setattr(_MeshSnapshot, 'matches', unexpected)
+    monkeypatch.setattr(visual, '_on_matrix_change', unexpected)
+    monkeypatch.setattr(visual, '_update_text', unexpected)
+    monkeypatch.setattr(visual, '_on_highlight_change_impl', unexpected)
+    monkeypatch.setattr(layer, '_prepare_thumbnail', unexpected)
+    monkeypatch.setattr(visual.node.shape_faces, 'set_data', unexpected)
+    _navigate(viewer, 1)
+    _navigate(viewer, 2)
+
+
+def test_static_shapes_retained_views(static_shapes, monkeypatch):
+    viewer, _, layer, visual = static_shapes
+    mesh = layer._data_view._mesh
+    column = mesh.vertices[:, 0]
+    colors = mesh.displayed_triangles_colors
+    # Establish a snapshot after exposing the writable arrays.
+    _navigate(viewer, 1)
+    uploads = Mock(wraps=visual.node.shape_faces.set_data)
+    monkeypatch.setattr(visual.node.shape_faces, 'set_data', uploads)
+    _navigate(viewer, 2)
+    uploads.assert_not_called()
+
+    column += 1
+    _navigate(viewer, 0)
+    uploads.assert_called_once()
+    np.testing.assert_array_equal(
+        uploads.call_args.kwargs['vertices'][:, 1], column
+    )
+    colors[0] = [0, 0, 1, 1]
+    _navigate(viewer, 1)
+    assert uploads.call_count == 2
+    np.testing.assert_array_equal(
+        uploads.call_args.kwargs['face_colors'], colors
+    )
+
+
+def test_static_shapes_mesh_edits(static_shapes, monkeypatch):
+    viewer, _, layer, visual = static_shapes
+    uploads = Mock(wraps=visual.node.shape_faces.set_data)
+    monkeypatch.setattr(visual.node.shape_faces, 'set_data', uploads)
+    view = layer._data_view
+    before = visual.node.shape_faces.mesh_data.get_vertices().copy()
+    view.shift(0, np.array([1, 2]))
+    _navigate(viewer, 1)
+    uploads.assert_called_once()
+    np.testing.assert_allclose(
+        uploads.call_args.kwargs['vertices'], before + [2, 1]
+    )
+
+    green = np.array([0, 1, 0, 1], dtype=np.float32)
+    view.update_face_color(0, green, update=False)
+    _navigate(viewer, 2)
+    assert uploads.call_count == 2
+    np.testing.assert_array_equal(
+        uploads.call_args.kwargs['face_colors'][0], green
+    )
+    _navigate(viewer, 0)
+    assert uploads.call_count == 2
+
+
+def test_static_shapes_visible_text_and_selection(static_shapes, monkeypatch):
+    viewer, _, layer, visual = static_shapes
+    layer.features = {'name': ['label']}
+    layer.text = 'name'
+    layer.mode = 'select'
+    layer.selected_data = {0}
+    update = Mock(wraps=visual._update_text)
+    monkeypatch.setattr(visual, '_update_text', update)
+    _navigate(viewer, 1)
+    update.assert_called()
+    assert visual.node.text.visible
+    assert visual.node.shape_highlights.visible
+
+
+def test_static_shapes_transform_during_delivery(static_shapes, monkeypatch):
+    viewer, _, layer, visual = static_shapes
+    uploads = Mock(wraps=visual.node.shape_faces.set_data)
+    monkeypatch.setattr(visual.node.shape_faces, 'set_data', uploads)
+
+    def translate_on_load():
+        if layer.loaded:
+            layer._transforms['data2physical'].translate = (3, 5)
+
+    layer.events.loaded.connect(translate_on_load)
+    _navigate(viewer, 1)
+    np.testing.assert_array_equal(visual.node.transform.matrix[-1, :2], [5, 3])
+    uploads.assert_not_called()
