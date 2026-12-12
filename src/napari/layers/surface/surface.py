@@ -493,7 +493,7 @@ class Surface(IntensityVisualizationMixin, Layer):
     def faces(self, faces: np.ndarray) -> None:
         """Array of indices of mesh triangles."""
 
-        self.faces = faces
+        self._faces = faces
 
         self.refresh(extent=False)
         self.events.data(value=self.data)

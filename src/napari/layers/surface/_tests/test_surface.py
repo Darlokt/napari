@@ -292,6 +292,22 @@ def test_changing_surface():
     assert layer._view_vertex_values.ndim == 1
 
 
+def test_set_faces():
+    """Replacing the triangles refreshes the slice and emits one data event."""
+    vertices = np.array([[0, 0], [1, 0], [1, 1], [0, 1]])
+    layer = Surface((vertices, np.array([[0, 1, 2]])))
+    events = []
+    layer.events.data.connect(events.append)
+
+    faces = np.array([[0, 1, 3], [1, 2, 3]])
+    layer.faces = faces
+
+    np.testing.assert_array_equal(layer.faces, faces)
+    np.testing.assert_array_equal(layer._view_faces, faces)
+    assert len(events) == 1
+    np.testing.assert_array_equal(events[0].value[1], faces)
+
+
 def test_visiblity():
     """Test setting layer visibility."""
     np.random.seed(0)
