@@ -343,6 +343,59 @@ def test_surface_colors_outside_value_axes(per_frame):
     assert layer._view_vertex_colors is None
 
 
+@pytest.mark.parametrize('ndisplay', [2, 3])
+def test_surface_frame_preserves_face_order_and_vertex_attributes(ndisplay):
+    vertices = np.array(
+        [[-0.5, 0, 0], [1, 0, 0], [0, 0, 2], [0.5, 2, 0], [0, 3, 3]]
+    )
+    faces = np.array([[1, 2, 3], [3, 2, 0], [-5, 2, 3]], dtype=np.int32)
+    values = np.arange(10, dtype=np.float32).reshape(2, 5)
+    uv = np.arange(10, dtype=float).reshape(5, 2) / 10
+    layer = Surface((vertices, faces, values), texcoords=uv)
+    # Display x before y. With z hidden, row 1 is outside and row 4 is
+    # inside but unreferenced. Both boundary vertices belong to the slab.
+    layer._slice_dims(
+        Dims(ndim=4, ndisplay=ndisplay, point=(1, 0, 0, 0), order=(0, 1, 3, 2))
+    )
+    if ndisplay == 2:
+        rows = [0, 2, 3, 4]
+        axes = [2, 1]
+        expected_faces = [[2, 1, 0], [0, 1, 2]]
+    else:
+        rows = list(range(5))
+        axes = [0, 2, 1]
+        expected_faces = [[1, 2, 3], [3, 2, 0], [0, 2, 3]]
+    np.testing.assert_array_equal(
+        layer._view_vertices, vertices[rows][:, axes], strict=True
+    )
+    np.testing.assert_array_equal(layer._view_faces, expected_faces)
+    assert layer._view_faces.dtype == np.intp
+    np.testing.assert_array_equal(
+        layer._view_vertex_values, values[1, rows], strict=True
+    )
+    np.testing.assert_array_equal(layer._view_texcoords, uv[rows], strict=True)
+    for result, source in [
+        (layer._view_vertices, vertices),
+        (layer._view_faces, faces),
+        (layer._view_vertex_values, values),
+        (layer._view_texcoords, uv),
+    ]:
+        assert not np.shares_memory(result, source)
+
+
+def test_surface_slice_masked_coordinate():
+    """A masked Z coordinate excludes the vertex and its triangle."""
+    vertices = np.ma.array(
+        [[0, 0, 0], [0, 0, 1], [0, 1, 0], [0, 1, 1]], mask=False
+    )
+    vertices.mask[1, 0] = True
+    faces = np.array([[0, 1, 2], [0, 2, 3]])
+    layer = Surface((vertices, faces, np.arange(4)))
+
+    np.testing.assert_array_equal(layer._view_vertex_values, [0, 2, 3])
+    np.testing.assert_array_equal(layer._view_faces, [[0, 1, 2]])
+
+
 def test_changing_surface():
     """Test changing surface layer data"""
     np.random.seed(0)

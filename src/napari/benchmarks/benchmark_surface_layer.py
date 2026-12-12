@@ -4,6 +4,7 @@
 # https://github.com/napari/napari/blob/main/docs/BENCHMARKS.md
 import numpy as np
 
+from napari.components.dims import Dims
 from napari.layers import Surface
 
 
@@ -99,6 +100,43 @@ class Surface3DSuite:
     def mem_data(self, n):
         """Memory used by raw data."""
         return self.data
+
+
+class SurfaceSliceSuite:
+    """Slice a scalar time series on a grid with four rows per Z plane."""
+
+    params = [181, 513]
+    param_names = ['side']
+
+    def setup(self, side):
+        y, x = np.indices((side, side), dtype=np.float32)
+        vertices = np.column_stack(((y // 4).ravel(), y.ravel(), x.ravel()))
+        # Split each grid cell into two triangles.
+        corner = np.arange(side**2, dtype=np.int32).reshape(side, side)
+        a = corner[:-1, :-1].ravel()
+        faces = np.vstack(
+            [
+                np.column_stack((a, a + 1, a + side)),
+                np.column_stack((a + 1, a + side + 1, a + side)),
+            ]
+        )
+        values = np.stack((y.ravel(), x.ravel()))
+        layer = Surface((vertices, faces, values))
+        dims = Dims(
+            ndim=4,
+            ndisplay=3,
+            range=((0, side - 1, 1),) * 4,
+            point=(1, side // 8, 0, 0),
+        )
+        self.frame = layer._slicing_state._make_slice_request(dims)
+        dims.ndisplay = 2
+        self.slab = layer._slicing_state._make_slice_request(dims)
+
+    def time_scalar_frame(self, side):
+        self.frame()
+
+    def time_thin_slab(self, side):
+        self.slab()
 
 
 if __name__ == '__main__':

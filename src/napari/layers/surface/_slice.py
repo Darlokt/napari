@@ -72,9 +72,7 @@ class _SurfaceSliceRequest:
         if len(self.data) == 0:
             return self._empty_response()
 
-        not_disp = list(self.slice_input.not_displayed)
-        disp = list(self.slice_input.displayed)
-        vert_orig = self.data[0]
+        disp = self.slice_input.displayed
 
         # the presence of vertex_values can add extra dimensions to the layer
         # which are not present in the data itself. We need to adjust for this
@@ -90,7 +88,7 @@ class _SurfaceSliceRequest:
             )
             return self._empty_response()
 
-        if not not_disp:
+        if not self.slice_input.not_displayed:
             return _SurfaceSliceResponse(
                 vertices=self.data[0][:, disp],
                 faces=self.data[1],
@@ -101,59 +99,15 @@ class _SurfaceSliceRequest:
                 request_id=self.id,
             )
 
-        # do the slicing based on the point and margins
-        point, m_left, m_right = self.data_slice.as_array()
-
         # Value axes lead the source array regardless of the viewer order.
         # Check before truncating so negative fractions don't select frame 0.
+        point = self.data_slice.point
         for axis, size in enumerate(values_orig.shape[:-1]):
             if not 0 <= point[axis] < size:
                 return self._empty_response()
-        frame_index = tuple(point[:extra_dims].astype(int))
+        frame_index = tuple(int(x) for x in point[:extra_dims])
 
-        if self.projection_mode == 'none':
-            low = point.copy()
-            high = point.copy()
-        else:
-            low = point - m_left
-            high = point + m_right
-
-        # assume slice thickness of 1 in data pixels
-        # (same as before thick slices were implemented)
-        too_thin_slice = np.isclose(high, low)
-        low[too_thin_slice] -= 0.5
-        high[too_thin_slice] += 0.5
-
-        disp_for_vert = [d - extra_dims for d in disp if d >= extra_dims]
-        not_disp_for_vert = [
-            d - extra_dims for d in not_disp if d >= extra_dims
-        ]
-
-        # actually do the slicing (for vertices)
-        low_vert = low[extra_dims:][not_disp_for_vert]
-        high_vert = high[extra_dims:][not_disp_for_vert]
-
-        vertices_not_disp = vert_orig[:, not_disp_for_vert]
-        inside_slice = np.all(
-            (vertices_not_disp >= low_vert) & (vertices_not_disp <= high_vert),
-            axis=1,
-        )
-        valid_vertices = np.argwhere(inside_slice).reshape(-1)
-
-        vertices_disp = vert_orig[:, disp_for_vert]
-        vertices = vertices_disp[valid_vertices]
-
-        # mapping of old vertex indices to new vertex indices. Indexing at
-        # a non-valid index is undefined, but shouldn't happen
-        old_to_new = np.empty(vertices_not_disp.shape[0], dtype=int)
-        old_to_new[valid_vertices] = np.arange(valid_vertices.shape[0])
-
-        valid_mask = np.zeros(vertices_not_disp.shape[0], dtype=bool)
-        valid_mask[valid_vertices] = True
-        valid_faces_mask = valid_mask[self.data[1]].all(axis=1)
-        valid_faces = self.data[1][valid_faces_mask]
-        faces = old_to_new[valid_faces]
-
+        vertices, faces, valid_vertices = self._slice_geometry(extra_dims)
         values = texcoords = None
         vertex_colors = self.vertex_colors
         if vertex_colors is not None:
@@ -176,6 +130,67 @@ class _SurfaceSliceRequest:
             slice_input=self.slice_input,
             request_id=self.id,
         )
+
+    def _slice_geometry(
+        self, extra_dims: int
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return displayed vertices, remapped faces and source vertex indices."""
+        vertices, faces = self.data[:2]
+        displayed = [d - extra_dims for d in self.slice_input.displayed]
+        hidden = [d for d in self.slice_input.not_displayed if d >= extra_dims]
+
+        # Reading the three corners separately can trigger repeated lazy
+        # reads. Keep the original indexing for lazy and masked arrays.
+        numpy_mesh = (
+            all(
+                a is None or type(a) is np.ndarray
+                for a in (*self.data, self.vertex_colors, self.texcoords)
+            )
+            and faces.ndim == 2
+            and faces.shape[1] == 3
+            and faces.dtype.kind in 'iu'
+        )
+        if numpy_mesh and not hidden:
+            # Only the value frame changes. Indexing the identity map keeps
+            # negative indices, bounds checks and the usual sliced face dtype.
+            rows = np.arange(len(vertices), dtype=np.intp)
+            return vertices[:, displayed], rows[faces], rows
+
+        point, m_left, m_right = self.data_slice.as_array()
+        if self.projection_mode == 'none':
+            low = point.copy()
+            high = point.copy()
+        else:
+            low = point - m_left
+            high = point + m_right
+
+        # assume slice thickness of 1 in data pixels
+        # (same as before thick slices were implemented)
+        too_thin_slice = np.isclose(high, low)
+        low[too_thin_slice] -= 0.5
+        high[too_thin_slice] += 0.5
+
+        coords = vertices[:, [d - extra_dims for d in hidden]]
+        inside = np.all(
+            (coords >= low[hidden]) & (coords <= high[hidden]), axis=1
+        )
+        if numpy_mesh:
+            rows = np.flatnonzero(inside)
+            selected = vertices[np.ix_(rows, displayed)]
+            # Keep only whole triangles, in their original order.
+            a, b, c = faces.T
+            keep = inside[a] & inside[b] & inside[c]
+        else:
+            rows = np.argwhere(inside).reshape(-1)
+            selected = vertices[:, displayed][rows]
+            valid = np.zeros(coords.shape[0], dtype=bool)
+            valid[rows] = True
+            keep = valid[faces].all(axis=1)
+
+        # Only vertices of retained faces are looked up in this map.
+        old_to_new = np.empty(coords.shape[0], dtype=np.intp)
+        old_to_new[rows] = np.arange(rows.shape[0])
+        return selected, old_to_new[faces[keep]], rows
 
     def _empty_response(self) -> _SurfaceSliceResponse:
         return _SurfaceSliceResponse(
