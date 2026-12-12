@@ -42,6 +42,7 @@ def test_empty_shape_list():
     """Test instantiating empty ShapeList."""
     shape_list = ShapeList()
     assert len(shape_list.shapes) == 0
+    assert shape_list._mesh.displayed_triangles_to_shape_index.size == 0
 
 
 def test_adding_to_shape_list():
@@ -446,9 +447,9 @@ def _assert_displayed_mesh(shape_list, draw_order):
     mesh = shape_list._mesh
     shapes = [shape_list.shapes[i] for i in draw_order]
     corners = np.concatenate([s._all_triangles() for s in shapes])
-    npt.assert_array_equal(
-        mesh.vertices[mesh.displayed_triangles],
-        corners.astype(mesh.vertices.dtype),
+    # Packed vertices may have been stored as float32 before a reallocation.
+    npt.assert_allclose(
+        mesh.vertices[mesh.displayed_triangles], corners, rtol=1e-6
     )
     npt.assert_array_equal(
         mesh.displayed_triangles_to_shape_index,
@@ -470,6 +471,17 @@ def test_displayed_mesh_in_slice(shape_li_3d, plane, order):
     shape_li_3d.update_z_indices(range(4), [2, 0, -1, 0])
     shape_li_3d.slice_key = (plane,)
     _assert_displayed_mesh(shape_li_3d, order)
+
+
+def test_empty_slice_clears_displayed_geometry(shape_li_3d):
+    shape_li_3d.slice_key = (0,)
+    shape_li_3d.slice_key = (0.5,)
+    mesh = shape_li_3d._mesh
+    assert mesh.displayed_triangles.shape == (0, 3)
+    assert mesh.displayed_triangles_colors.shape == (0, 4)
+    assert mesh.displayed_triangles_to_shape_index.size == 0
+    assert shape_li_3d.displayed_vertices.shape == (0, 2)
+    assert shape_li_3d.displayed_vertices_to_shape_num.size == 0
 
 
 def test_displayed_mesh_after_shrink(shape_li):
@@ -583,7 +595,7 @@ def _z_state(shape_list):
     return (
         shape_list._z_index.copy(),
         shape_list._z_order.copy(),
-        shape_list._mesh.triangles_z_order.copy(),
+        shape_list._mesh.displayed_triangles_to_shape_index.copy(),
         shape_list._mesh.displayed_triangles.copy(),
         shape_list._mesh.displayed_triangles_colors.copy(),
     )
@@ -628,13 +640,7 @@ def test_update_z_indices_length_mismatch():
 
 @pytest.mark.parametrize('seed', range(8))
 def test_z_order_consistent_after_transform(seed):
-    """`transform` leaves the z order valid without rebuilding it itself.
-
-    An affine transform changes corner sharpness, which changes how many
-    triangles the edge triangulation emits. When that grows past the allocated
-    range `_update_mesh_triangles` reallocates and is responsible for
-    rebuilding `triangles_z_order`; nothing else does.
-    """
+    """Changes to edge triangulation preserve the displayed shape order."""
     rng = np.random.default_rng(seed)
     shape_list = ShapeList()
     shape_list.add(
@@ -649,10 +655,4 @@ def test_z_order_consistent_after_transform(seed):
         shape_list.transform(0, matrix)
         shape_list.scale(1, 1.5, center=(0, 0))
 
-        z_order = shape_list._mesh.triangles_z_order
-        npt.assert_array_equal(
-            np.sort(z_order), np.arange(len(shape_list._mesh.triangles))
-        )
-        assert len(shape_list._mesh.displayed_triangles) == len(
-            shape_list._mesh.triangles
-        )
+        _assert_displayed_mesh(shape_list, [1, 2, 0])

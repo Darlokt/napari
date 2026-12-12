@@ -428,7 +428,7 @@ class ShapeList:
     ) -> None:
         self._ndisplay = ndisplay
         self.shapes: list[Shape] = []
-        self._displayed = np.array([])
+        self._displayed = np.empty(0, dtype=bool)
         self._slice_key = np.array([])
         self.displayed_vertices = np.array([], dtype=CoordinateDtype)
         self.displayed_vertices_to_shape_num = np.array([], dtype=IndexDtype)
@@ -484,45 +484,19 @@ class ShapeList:
         return slice(start, start + shape.triangles_count)
 
     @staticmethod
-    def _slicess_to_array(slices: Sequence[slice]) -> np.ndarray:
-        count = sum(r.stop - r.start for r in slices)
-        res = np.empty(count, dtype=np.int64)
-        begin = 0
-        for r in slices:
-            end = begin + (r.stop - r.start)
-            res[begin:end] = np.arange(r.start, r.stop)
-            begin = end
-        return res
-
-    def _mesh_triangles_range_seq(
-        self, shape_indexes: IndexArray
+    def _active_rows(
+        starts: IndexArray, counts: IndexArray
     ) -> np.ndarray | slice:
-        """Return the range of mesh triangles for a sequence of shape indexes."""
-        if (
-            shape_indexes[-1] - shape_indexes[0] == len(shape_indexes) - 1
-        ):  # If the sequence is continuous, return a range
-            start = self._mesh.triangles_index[shape_indexes[0]]
-            end = self._mesh.triangles_index[shape_indexes[-1]]
-            end_shape = self.shapes[shape_indexes[-1]]
-            return slice(start, end + end_shape.triangles_count)
-        # If the sequence is not continuous, return a numpy array
-        ranges = [self._mesh_triangles_slice(i) for i in shape_indexes]
-        return self._slicess_to_array(ranges)
+        """Select used rows in shape order, skipping padding left by edits."""
+        if not len(starts):
+            return slice(0, 0)
+        if np.all(starts[1:] == starts[:-1] + counts[:-1]):
+            return slice(starts[0], starts[-1] + counts[-1])
 
-    def _vertices_range_seq(
-        self, shape_indexes: IndexArray
-    ) -> np.ndarray | slice:
-        """Return the range of vertices for a sequence of shape indexes."""
-        if (
-            shape_indexes[-1] - shape_indexes[0] == len(shape_indexes) - 1
-        ):  # If the sequence is continuous, return a range
-            start = self._vertices_index[shape_indexes[0]]
-            end = self._vertices_index[shape_indexes[-1]]
-            end_shape = self.shapes[shape_indexes[-1]]
-            return slice(start, end + end_shape.data_displayed.shape[0])
-        # If the sequence is not continuous, return a numpy array
-        slicess = [self._vertices_slice(i) for i in shape_indexes]
-        return self._slicess_to_array(slicess)
+        # Shift each run of consecutive output rows to its physical start.
+        ends = np.cumsum(counts, dtype=np.intp)
+        offsets = starts - (ends - counts)
+        return np.arange(ends[-1]) + np.repeat(offsets, counts)
 
     def _mesh_triangles_slice_available(self, shape_index: int) -> slice:
         """Return the available slice of mesh triangles for a given shape index."""
@@ -704,47 +678,18 @@ class ShapeList:
             self._clear_cache()
             self._update_displayed()
 
-    def _update_displayed_triangles_to_shape_index(
-        self, displayed_indices: IndexArray
-    ) -> None:
-        """Update the displayed triangles to shape index mapping."""
-        if (
-            self._mesh.displayed_triangles_to_shape_index.shape[0]
-            != self._mesh.displayed_triangles.shape[0]
-        ):
-            self._mesh.displayed_triangles_to_shape_index = np.full(
-                self._mesh.displayed_triangles.shape[0], -1, dtype=IndexDtype
-            )
-        shift_idx = 0
-        for i in displayed_indices:
-            begin = self._mesh.triangles_index[i]
-            end = self._mesh.triangles_index[i + 1]
-            elem_num = end - begin
-            self._mesh.displayed_triangles_to_shape_index[
-                shift_idx : shift_idx + elem_num
-            ] = i
-            shift_idx += elem_num
-
-    def _update_displayed_vertices_to_shape_num(
-        self, displayed_indices: IndexArray
-    ) -> None:
-        """Update the displayed vertices to shape index mapping."""
-        if (
-            self.displayed_vertices_to_shape_num.shape[0]
-            != self.displayed_vertices.shape[0]
-        ):
-            self.displayed_vertices_to_shape_num = np.full(
-                self.displayed_vertices.shape[0], -1, dtype=IndexDtype
-            )
-        shift_idx = 0
-        for i in displayed_indices:
-            begin = self._vertices_index[i]
-            end = self._vertices_index[i + 1]
-            elem_num = end - begin
-            self.displayed_vertices_to_shape_num[
-                shift_idx : shift_idx + elem_num
-            ] = i
-            shift_idx += elem_num
+    def _update_displayed_triangles(self, draw_order: IndexArray) -> None:
+        """Use the same rows for drawing, coloring and 3D picking."""
+        mesh = self._mesh
+        counts = np.fromiter(
+            (self.shapes[i].triangles_count for i in draw_order),
+            dtype=IndexDtype,
+            count=len(draw_order),
+        )
+        rows = self._active_rows(mesh.triangles_index[draw_order], counts)
+        mesh.displayed_triangles = mesh.triangles[rows]
+        mesh.displayed_triangles_colors = mesh.triangles_colors[rows]
+        mesh.displayed_triangles_to_shape_index = np.repeat(draw_order, counts)
 
     def _update_displayed(self) -> None:
         """Update the displayed data based on the slice key.
@@ -770,34 +715,26 @@ class ShapeList:
                 np.abs(self.slice_keys - slice_key) < 0.5, axis=(1, 2)
             )
         else:
-            self._displayed = np.array([])
-        disp_indices: IndexArray = np.nonzero(self._displayed)[0]
+            self._displayed = np.empty(0, dtype=bool)
 
-        z_order = self._mesh.triangles_z_order
+        # Filter shapes before expanding them into triangle rows. The packed
+        # mesh is in layer order, which can differ from the drawing order.
+        draw_order = self._z_order[self._displayed[self._z_order]]
+        self._update_displayed_triangles(draw_order)
 
-        triangle_ranges: IndexArray | slice
-        vertices_range: IndexArray | slice
-
-        if disp_indices.size == 0:
-            triangle_ranges = np.array([], dtype=np.int64)  # pyrefly: ignore [bad-assignment]
-            vertices_range = np.array([], dtype=np.int64)  # pyrefly: ignore [bad-assignment]
-        else:
-            triangle_ranges = self._mesh_triangles_range_seq(disp_indices)
-            vertices_range = self._vertices_range_seq(disp_indices)
-
-        self._mesh.displayed_triangles = self._mesh.triangles[
-            z_order[triangle_ranges]
-        ]
-
-        self._update_displayed_triangles_to_shape_index(disp_indices)
-
-        self._mesh.displayed_triangles_colors = self._mesh.triangles_colors[
-            z_order[triangle_ranges]
-        ]
-
-        self.displayed_vertices = self._vertices[vertices_range]
-        self._update_displayed_vertices_to_shape_num(disp_indices)
-        self.displayed_index = self._vertices_index[disp_indices]
+        # Editing handles stay in layer order regardless of stacking.
+        visible = np.flatnonzero(self._displayed).astype(
+            IndexDtype, copy=False
+        )
+        counts = np.fromiter(
+            (len(self.shapes[i].data_displayed) for i in visible),
+            dtype=IndexDtype,
+            count=len(visible),
+        )
+        self.displayed_index = self._vertices_index[visible]
+        rows = self._active_rows(self.displayed_index, counts)
+        self.displayed_vertices = self._vertices[rows]
+        self.displayed_vertices_to_shape_num = np.repeat(visible, counts)
 
     def add(
         self,
@@ -1233,8 +1170,6 @@ class ShapeList:
                     self._mesh.triangles_colors[triangles_slice.stop :],
                 ]
             )
-            # Callers that only change geometry rely on this.
-            self._update_z_order()
 
     def remove(self, index: int, renumber: bool = True) -> None:
         """Removes a single shape located at index.
@@ -1420,19 +1355,10 @@ class ShapeList:
 
     @_batch_dec
     def _update_z_order(self) -> None:
-        """Updates the z order of the triangles given the z_index list"""
-        self._z_order = np.argsort(self._z_index, kind='stable')  # pyrefly: ignore [bad-assignment]
-        if len(self._z_order) == 0:
-            self._mesh.triangles_z_order = np.empty(0, dtype=ZOrderDtype)
-        else:
-            idx = self._mesh.triangles_index
-            counts = np.empty(idx.shape, dtype=idx.dtype)
-            counts[:-1] = idx[1:] - idx[:-1]
-            counts[-1] = len(self._mesh.triangles) - idx[-1]
-            triangles_z_order = [
-                np.arange(idx[z], idx[z] + counts[z]) for z in self._z_order
-            ]
-            self._mesh.triangles_z_order = np.concatenate(triangles_z_order)
+        """Order shapes by increasing z index, preserving layer order for ties."""
+        self._z_order = np.argsort(self._z_index, kind='stable').astype(
+            IndexDtype, copy=False
+        )
         self._update_displayed()
 
     @_batch_dec
@@ -1482,7 +1408,6 @@ class ShapeList:
             self._edge_color[index] = edge_color
 
         self.update(index)
-        self._update_z_order()
 
     def update_edge_width(self, index, edge_width) -> None:
         """Updates the edge width of a single shape located at index.
@@ -1595,7 +1520,6 @@ class ShapeList:
                 shape = self.shapes[index]
                 shape.dims_order = dims_order
                 self.update(index)
-        self._update_z_order()
 
     def update_z_index(self, index, z_index) -> None:
         """Updates the z order of a single shape located at index.
@@ -1947,7 +1871,7 @@ class ShapeList:
             z_index = [
                 self._visible_shapes[i][1].z_index for i in inside_indices
             ]
-            pos = np.argsort(z_index)
+            pos = np.argsort(z_index, kind='stable')
             return self._visible_shapes[
                 next(
                     inside_indices[p]

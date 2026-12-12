@@ -2408,7 +2408,7 @@ def test_value_with_tied_z_indices():
     z_indices = (np.arange(14) % 3).tolist()
     data = np.repeat([[[0, 0], [0, 2], [2, 2], [2, 0]]], 14, axis=0)
     layer = Shapes(data, shape_type='rectangle', z_index=z_indices)
-    assert layer.get_value((1, 1))[0] == 11
+    assert layer.get_value((1, 1)) == (11, None)
 
 
 def test_value_with_fractional_slice_key():
@@ -2465,6 +2465,7 @@ def test_value_non_convex():
     assert layer.get_value((10, 3)) == (None, None)
 
 
+@pytest.mark.parametrize('z_index', [0, [2, 1, 0]])
 @pytest.mark.parametrize(
     (
         'position',
@@ -2486,9 +2487,9 @@ def test_value_non_convex():
     ],
 )
 def test_value_3d(
-    position, view_direction, dims_displayed, world, scale, expected
+    position, view_direction, dims_displayed, world, scale, expected, z_index
 ):
-    """Test get_value in 3D with and without scale"""
+    """3D picks follow ray depth regardless of shape stacking order."""
     data = np.array(
         [
             [
@@ -2501,7 +2502,7 @@ def test_value_3d(
             [[0, 5, 10, 10], [0, 5, 10, 30], [0, 5, 30, 30], [0, 5, 30, 10]],
         ]
     )
-    layer = Shapes(data, scale=scale)
+    layer = Shapes(data, scale=scale, z_index=z_index)
     layer._slice_dims(Dims(ndim=4, ndisplay=3, point=(0, 0, 0, 0)))
     value, _ = layer.get_value(
         position,

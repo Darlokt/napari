@@ -9,13 +9,11 @@ from napari.layers.shapes.shape_types import (
     ShapeColorDtype,
     TriangleArray,
     TriangleDtype,
-    ZOrderArray,
-    ZOrderDtype,
 )
 
 
 class Mesh:
-    """Contains meshses of shapes that will ultimately get rendered.
+    """Contains packed shape meshes and their visible triangles in draw order.
 
     Parameters
     ----------
@@ -42,18 +40,20 @@ class Mesh:
          `vertices_centers` to get the actual vertex positions.
          The scaling corresponds to the width of the edge
     vertices_index : np.ndarray
-         Qx2 array of the index (0, ..., N-1) of each shape that each vertex
-         corresponds and the mesh type (0, 1) for face or edge.
+        Start of each shape's vertex allocation, followed by the total size.
     triangles : np.ndarray
         Px3 array of vertex indices that form the mesh triangles
     triangles_index : np.ndarray
-        Px2 array of  the index (0, ..., N-1) of each shape that each triangle
-        corresponds and the mesh type (0, 1) for face or edge.
+        Start of each shape's triangle allocation, followed by the total size.
+        After edits, a shape may use fewer rows than its allocation.
     triangles_colors : np.ndarray
         Px4 array of the rgba color of each triangle
-    triangles_z_order : np.ndarray
-        Length P array of the z order of each triangle. Must be a permutation
-        of (0, ..., P-1)
+    displayed_triangles : np.ndarray
+        Vertex indices for visible triangles in draw order.
+    displayed_triangles_colors : np.ndarray
+        RGBA color of each displayed triangle.
+    displayed_triangles_to_shape_index : np.ndarray
+        Layer index of the shape that owns each displayed triangle.
 
     Notes
     -----
@@ -67,7 +67,6 @@ class Mesh:
     vertices_centers: CoordinateArray
     vertices_offsets: CoordinateArray
     triangles: TriangleArray
-    triangles_z_order: ZOrderArray
     triangles_colors: ShapeColorArray
     displayed_triangles: TriangleArray
     displayed_triangles_colors: ShapeColorArray
@@ -92,10 +91,9 @@ class Mesh:
         self.triangles = np.empty((0, 3), dtype=TriangleDtype)
         self.triangles_index = np.zeros(1, dtype=IndexDtype)
         self.triangles_colors = np.empty((0, 4), dtype=ShapeColorDtype)
-        self.triangles_z_order = np.empty(0, dtype=ZOrderDtype)
 
         self.displayed_triangles = np.empty((0, 3), dtype=TriangleDtype)
-        self.displayed_triangles_to_shape_index = np.zeros(1, dtype=IndexDtype)
+        self.displayed_triangles_to_shape_index = np.empty(0, dtype=IndexDtype)
         self.displayed_triangles_colors = np.empty(
             (0, 4), dtype=ShapeColorDtype
         )
