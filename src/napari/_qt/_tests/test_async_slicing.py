@@ -73,6 +73,49 @@ def test_async_out_of_bounds_layer_loaded(make_napari_viewer, qtbot):
 
 
 @pytest.mark.usefixtures('_enable_async')
+@pytest.mark.parametrize('colors', [False, True])
+def test_async_surface_computes_before_presentation(
+    make_napari_viewer, qtbot, colors
+):
+    """Applying a completed surface slice must not start Dask on Qt."""
+    import dask.array as da
+    from dask.callbacks import Callback
+
+    viewer = make_napari_viewer(ndisplay=3)
+    values = np.arange(6).reshape(2, 3)
+    rgba = np.arange(24).reshape(2, 3, 4) / 24
+    with viewer._layer_slicer.force_sync():
+        layer = viewer.add_surface(
+            (
+                da.asarray([[0, 0, 0], [1, 0, 0], [0, 1, 1]]),
+                da.asarray([[0, 1, 2]]),
+                da.from_array(values, chunks=(1, 3)),
+            ),
+            vertex_colors=da.asarray(rgba) if colors else None,
+            texcoords=da.asarray(rgba[0, :, :2]),
+            texture=np.ones((4, 4, 3), dtype=np.float32),
+            contrast_limits=(0, 5),
+            cache=False,
+        )
+        viewer.dims.set_current_step(0, 0)
+
+    threads = []
+    with Callback(start=lambda _: threads.append(threading.current_thread())):
+        viewer.dims.set_current_step(0, 1)
+        qtbot.waitUntil(lambda: layer.loaded)
+
+    assert threads
+    assert threading.main_thread() not in threads
+    visual = viewer.window._qt_viewer.canvas.layer_to_visual[layer]
+    mesh = visual.node.mesh_data
+    if colors:
+        np.testing.assert_allclose(mesh.get_vertex_colors(), rgba[1])
+    else:
+        np.testing.assert_array_equal(mesh.get_vertex_values(), values[1])
+    np.testing.assert_array_equal(layer._view_texcoords, rgba[0, :, :2])
+
+
+@pytest.mark.usefixtures('_enable_async')
 def test_async_slice_image_on_order_change(make_napari_viewer, qtbot, rng):
     viewer = make_napari_viewer()
     data = rng.random((3, 5, 7))

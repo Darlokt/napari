@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import copy
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Self
 
+import dask
 import numpy as np
 
 from napari.layers.base import Layer, _LayerSlicingState
@@ -26,6 +28,7 @@ from napari.layers.utils.interactivity_utils import (
 )
 from napari.layers.utils.layer_utils import _FeatureTable, calc_data_range
 from napari.types import LayerDataType
+from napari.utils._dask_utils import DaskIndexer
 from napari.utils._dtype import normalize_dtype
 from napari.utils.events import Event
 from napari.utils.events.event_utils import connect_no_arg
@@ -516,6 +519,10 @@ class Surface(IntensityVisualizationMixin, Layer):
         else:
             maxs = np.max(self.vertices, axis=0)
             mins = np.min(self.vertices, axis=0)
+            if dask.is_dask_collection(self.vertices):
+                # Iterating lazy reductions would reread the vertices for
+                # every coordinate of each bound.
+                mins, maxs = dask.compute(mins, maxs)
 
             # The full dimensionality and shape of the layer is determined by
             # the number of additional vertex value dimensions and the
@@ -838,10 +845,16 @@ class _SurfaceSlicingState(_LayerSlicingState):
         # See Image._make_slice_request to understand why we evaluate this here
         # instead of using `self._data_slice`.
         data_slice = self._slice_indices(slice_input, dims)
-        return self.make_slice_request_internal(slice_input, data_slice)
+        return self.make_slice_request_internal(
+            slice_input, data_slice, dask_indexer=self.dask_optimized_slicing
+        )
 
     def make_slice_request_internal(
-        self, slice_input: _SliceInput, data_slice: _ThickNDSlice
+        self,
+        slice_input: _SliceInput,
+        data_slice: _ThickNDSlice,
+        *,
+        dask_indexer: DaskIndexer = nullcontext,
     ) -> _SurfaceSliceRequest:
         return _SurfaceSliceRequest(
             slice_input=slice_input,
@@ -849,6 +862,7 @@ class _SurfaceSlicingState(_LayerSlicingState):
             vertex_colors=self.layer.vertex_colors,
             texcoords=self.layer.texcoords,
             data_slice=data_slice,
+            dask_indexer=dask_indexer,
             projection_mode=self.layer.projection_mode,  # pyrefly: ignore [bad-argument-type]
         )
 
