@@ -441,6 +441,72 @@ def test_multi_layer_data(shape_li_3d):
     assert shape_li_3d._mesh.displayed_triangles_colors.shape[0] == 20
 
 
+def _assert_displayed_mesh(shape_list, draw_order):
+    """Compare the displayed mesh with each shape's own triangulation."""
+    mesh = shape_list._mesh
+    shapes = [shape_list.shapes[i] for i in draw_order]
+    corners = np.concatenate([s._all_triangles() for s in shapes])
+    npt.assert_array_equal(
+        mesh.vertices[mesh.displayed_triangles],
+        corners.astype(mesh.vertices.dtype),
+    )
+    npt.assert_array_equal(
+        mesh.displayed_triangles_to_shape_index,
+        np.repeat(draw_order, [s.triangles_count for s in shapes]),
+    )
+    colors = []
+    for i in draw_order:
+        shape = shape_list.shapes[i]
+        colors.extend([shape_list.face_color[i]] * shape.face_triangles_count)
+        colors.extend([shape_list.edge_color[i]] * shape.edge_triangles_count)
+    npt.assert_array_equal(mesh.displayed_triangles_colors, colors)
+
+
+@pytest.mark.parametrize(('plane', 'order'), [(0, [2, 0]), (1, [1, 3])])
+def test_displayed_mesh_in_slice(shape_li_3d, plane, order):
+    """Draw in z order on plane 0 and break ties in layer order on plane 1."""
+    shape_li_3d.face_color = np.eye(4)
+    shape_li_3d.edge_color = 1 - np.eye(4)
+    shape_li_3d.update_z_indices(range(4), [2, 0, -1, 0])
+    shape_li_3d.slice_key = (plane,)
+    _assert_displayed_mesh(shape_li_3d, order)
+
+
+def test_displayed_mesh_after_shrink(shape_li):
+    """Unused triangle and vertex slots between visible shapes are skipped."""
+    shape_li.edit(1, np.array([[5, 5], [15, 5], [10, 15]]), new_type=Polygon)
+    _assert_displayed_mesh(shape_li, [0, 1, 2, 3])
+
+    shape_li.update_z_indices(range(4), [3, 0, 2, 1])
+    _assert_displayed_mesh(shape_li, [1, 3, 2, 0])
+    # Editing handles always follow layer order.
+    vertices = [s.data_displayed for s in shape_li.shapes]
+    npt.assert_array_equal(
+        shape_li.displayed_vertices, np.concatenate(vertices)
+    )
+    npt.assert_array_equal(
+        shape_li.displayed_vertices_to_shape_num,
+        np.repeat(range(4), [len(v) for v in vertices]),
+    )
+
+
+def test_inside_3d_with_reversed_z_order():
+    square = np.array([[0, 0, 0], [0, 2, 0], [0, 2, 2], [0, 0, 2]])
+    shape_list = ShapeList(
+        [
+            Polygon(square, ndisplay=3, z_index=1),
+            Polygon(square + [0, 4, 0], ndisplay=3, z_index=0),
+        ],
+        ndisplay=3,
+    )
+    for i, y in enumerate([1, 5]):
+        owner, point = shape_list._inside_3d(
+            np.array([-3.0, y, 0.75]), np.array([1.0, 0, 0])
+        )
+        assert owner == i
+        npt.assert_allclose(point, [0, y, 0.75], atol=1e-6)
+
+
 LAYER_COUNT = 16
 
 

@@ -2403,6 +2403,14 @@ def test_value():
     assert value == (None, None)
 
 
+def test_value_with_tied_z_indices():
+    """Pick the last rectangle drawn among those with the highest z index."""
+    z_indices = (np.arange(14) % 3).tolist()
+    data = np.repeat([[[0, 0], [0, 2], [2, 2], [2, 0]]], 14, axis=0)
+    layer = Shapes(data, shape_type='rectangle', z_index=z_indices)
+    assert layer.get_value((1, 1))[0] == 11
+
+
 def test_value_with_fractional_slice_key():
     """A non-integer translate puts the displayed slice between whole slices."""
     layer = Shapes(ndim=3, translate=(5.1, 0, 0))
