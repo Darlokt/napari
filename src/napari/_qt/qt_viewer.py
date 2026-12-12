@@ -52,6 +52,7 @@ from napari.components.camera import Camera
 from napari.components.layerlist import LayerList
 from napari.errors import MultipleReaderError, ReaderPluginError
 from napari.layers.base.base import Layer
+from napari.layers.shapes import Shapes
 from napari.plugins import _npe2
 from napari.settings import get_settings
 from napari.settings._application import DaskSettings
@@ -127,10 +128,8 @@ def _npe2_decode_selected_filter(
     return None
 
 
-_SliceUpdate = (
-    dict[weakref.ReferenceType[Layer], Any]
-    | tuple[weakref.ReferenceType[Layer], int]
-)
+_SliceResponses = dict[weakref.ReferenceType[Layer], Any]
+_SliceUpdate = _SliceResponses | tuple[weakref.ReferenceType[Layer], int]
 
 
 class _SliceUpdateEvent(QEvent):
@@ -258,6 +257,10 @@ class QtViewer(QSplitter):
             tuple[_SliceUpdate, _SliceGroupInfo]
         ] = deque()
         self._applying_slice_updates = False
+        self._editing_shapes: set[Shapes] = set()
+        self._deferred_slices: (
+            tuple[_SliceResponses, _SliceGroupInfo] | None
+        ) = None
         self._presented_slice_ids: weakref.WeakKeyDictionary[Layer, int] = (
             weakref.WeakKeyDictionary()
         )
@@ -277,6 +280,7 @@ class QtViewer(QSplitter):
         )
 
         self.viewer.layers.events.inserted.connect(self._on_add_layer_change)
+        self.viewer.layers.events.removed.connect(self._on_layer_removed)
         self._future_ready.connect(self._add_result_from_future)
 
         self.setAcceptDrops(True)
@@ -667,6 +671,73 @@ class QtViewer(QSplitter):
             return
 
         self._pending_slice_updates.append((event.update, event.group))
+        self._drain_slice_updates()
+
+    def _on_shapes_edit(self, layer: Shapes) -> None:
+        if layer._is_editing and layer._grouped_slicing:
+            self._editing_shapes.add(layer)
+        else:
+            self._editing_shapes.discard(layer)
+        if not self._editing_shapes and self._deferred_slices is not None:
+            self._pending_slice_updates.appendleft(self._deferred_slices)
+            self._deferred_slices = None
+            self._drain_slice_updates()
+
+    def _discard_deferred_slice(self, layer: Layer) -> None:
+        if self._deferred_slices is None:
+            return
+        held, group = self._deferred_slices
+        weak_layer = weakref.ref(layer)
+        response = held.pop(weak_layer, None)
+        if not held:
+            self._deferred_slices = None
+        if response is not None:
+            self._on_slice_failed(weak_layer, response.request_id, group)
+
+    def _on_layer_visibility(self, event: Event) -> None:
+        if not event.source.visible:
+            self._discard_deferred_slice(event.source)
+
+    def _on_layer_removed(self, event: Event) -> None:
+        layer = event.value
+        layer.events.visible.disconnect(self._on_layer_visibility)
+        self._discard_deferred_slice(layer)
+        if isinstance(layer, Shapes):
+            if layer in self._editing_shapes:
+                layer._end_edit()
+            layer._edit_changed.disconnect(self._on_shapes_edit)
+
+    def _defer_slice_group(
+        self, responses: _SliceResponses, group: _SliceGroupInfo
+    ) -> None:
+        """Keep one complete view and the last reload of each of its layers."""
+        responses = responses.copy()
+        for weak_layer, response in tuple(responses.items()):
+            layer = weak_layer()
+            if layer is None or not self._can_apply_slice(
+                layer, response.request_id
+            ):
+                del responses[weak_layer]
+                self._on_slice_failed(weak_layer, response.request_id, group)
+        if not responses:
+            return
+        if self._deferred_slices is None:
+            self._deferred_slices = (responses, group)
+            return
+
+        held, previous = self._deferred_slices
+        if previous.same_view(group):
+            held.update(responses)
+            return
+
+        # A reload cannot replace the other layers of a full view.
+        if group.view_update and group.generation > previous.generation:
+            self._deferred_slices = (responses, group)
+            responses, group = held, previous
+        for weak_layer, response in responses.items():
+            self._on_slice_failed(weak_layer, response.request_id, group)
+
+    def _drain_slice_updates(self) -> None:
         if self._applying_slice_updates:
             return
 
@@ -679,6 +750,15 @@ class QtViewer(QSplitter):
                     update, group = self._pending_slice_updates.popleft()
                     if isinstance(update, tuple):
                         self._on_slice_failed(*update, group)
+                    elif self._editing_shapes and (
+                        group.view_update
+                        or self._deferred_slices is not None
+                        or any(
+                            weak_layer() in self._editing_shapes
+                            for weak_layer in update
+                        )
+                    ):
+                        self._defer_slice_group(update, group)
                     else:
                         self._apply_slice_group(update, group)
         finally:
@@ -693,6 +773,13 @@ class QtViewer(QSplitter):
         if self._applying_slice_updates:
             raise RuntimeError(
                 'Cannot wait for slices while applying slice updates'
+            )
+        if self._editing_shapes and (
+            self._deferred_slices is not None
+            or any(not layer.loaded for layer in self._editing_shapes)
+        ):
+            raise RuntimeError(
+                'Finish the Shapes edit before waiting for pending slices'
             )
         slicer = self.viewer._layer_slicer
         # A loaded observer may call us while submit() is pausing dispatch.
@@ -777,6 +864,9 @@ class QtViewer(QSplitter):
 
     def _on_active_change(self) -> None:
         """When active layer changes change keymap handler."""
+        for layer in tuple(self._editing_shapes):
+            if layer is not self.viewer.layers.selection.active:
+                layer._end_edit()
         self._key_map_handler.keymap_providers = (
             [self.viewer]
             if self.viewer.layers.selection.active is None
@@ -891,6 +981,9 @@ class QtViewer(QSplitter):
         layer : napari.layers.Layer
             Layer to be added.
         """
+        layer.events.visible.connect(self._on_layer_visibility)
+        if isinstance(layer, Shapes):
+            layer._edit_changed.connect(self._on_shapes_edit)
         vispy_layer = create_vispy_layer(
             layer, font_info=self.canvas.font_info()
         )
@@ -1162,6 +1255,11 @@ class QtViewer(QSplitter):
             return img
 
     def _prepare_screenshot(self) -> None:
+        if self._editing_shapes:
+            # Capture the visible preview. A newer plane may need a mouse
+            # release on this same thread before it can be presented.
+            return
+
         def wait_for_slices(timeout: float) -> None:
             try:
                 self._wait_until_slices_applied(timeout=timeout)
@@ -1563,6 +1661,8 @@ class QtViewer(QSplitter):
         # or Abort trap. (calling stop() when no animation is occurring is also
         # not a problem)
         self.dims.stop()
+        self._editing_shapes.clear()
+        self._deferred_slices = None
         self.canvas.delete()
         if self._console is not None:
             self._console.close()

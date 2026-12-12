@@ -89,6 +89,7 @@ if TYPE_CHECKING:
 
     import pandas as pd
 
+    from napari.components.dims import Dims
     from napari.layers.utils._slice_input import _SliceInput, _ThickNDSlice
 
 
@@ -1795,7 +1796,6 @@ class Shapes(Layer):
             #       but maybe follow up PR
             with self.block_thumbnail_update():
                 self._finish_drawing()
-
         else:
             self._end_edit()
 
@@ -2602,13 +2602,18 @@ class Shapes(Layer):
             self._clear_extent()
             extent = False
         if (
-            self._is_editing
-            and data_displayed
-            and self._grouped_slicing
+            data_displayed
+            and extent
+            and self.visible
+            and get_settings().experimental.async_
             and not self._refresh_blocked
         ):
-            # A drag has already changed the live mesh. A reload would use
-            # the slider position, which may be ahead of the displayed plane.
+            # Data edits change the live mesh on the displayed plane. Keep
+            # feedback local, even if a different plane is already pending.
+            # Visibility and transform changes refresh without the extent
+            # and still request the viewer's current coordinates.
+            if not self._is_editing:
+                self.set_view_slice()
             self._refresh_sync(
                 data_displayed=True,
                 thumbnail=thumbnail,
@@ -2837,9 +2842,7 @@ class Shapes(Layer):
         self._drag_box = None
         self._is_selecting = False
         self._fixed_vertex = None
-        self._value = (None, None)
         self._moving_value = (None, None)
-        self._last_cursor_position = None
 
     def _finish_drawing(self, event=None) -> None:
         """Publish the completed edit before allowing a new plane to arrive."""
@@ -2851,6 +2854,8 @@ class Shapes(Layer):
     def _commit_drawing(self) -> None:
         index = copy(self._moving_value[0])
         self._reset_drag()
+        self._value = (None, None)
+        self._last_cursor_position = None
         if self._is_creating is True and index is not None:
             if self._mode in {Mode.ADD_PATH, Mode.ADD_POLYLINE}:
                 vertices = self._data_view.shapes[index].data
@@ -3483,6 +3488,32 @@ class Shapes(Layer):
 
 class _ShapesSlicingState(_LayerSlicingState):
     layer: Shapes
+
+    def _make_slice_request(self, dims: Dims) -> _ShapesSliceRequest | None:
+        view = self.make_slice_input(dims)
+        if (
+            not self.layer._grouped_slicing
+            or view.ndisplay != self._slice_input.ndisplay
+            or view.order != self._slice_input.order
+        ):
+            # Mouse events start using a new layout immediately.
+            return None
+        return _ShapesSliceRequest(view)
+
+    def set_slice_input(self, slice_input: _SliceInput, force: bool) -> bool:
+        if self.layer._is_editing and slice_input != self._slice_input:
+            self.layer._end_edit()
+        return super().set_slice_input(slice_input, force)
+
+    def update_dims(self) -> None:
+        if self._slice_input.ndim != self.ndim:
+            super()._set_data_changed()
+        super().update_dims()
+
+    def _set_data_changed(self) -> None:
+        # A view-only request remains valid after edits to the live geometry.
+        if not self.layer._grouped_slicing:
+            super()._set_data_changed()
 
     def _update_slice_response(self, response: _ShapesSliceRequest) -> None:
         # Resolve the world plane with the current transform and live shapes.

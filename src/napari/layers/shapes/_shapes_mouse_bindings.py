@@ -96,7 +96,8 @@ def _select(layer: Shapes, event: MouseEvent) -> Generator[None, None, None]:
     """
     shift = 'Shift' in event.modifiers
     # on press
-    value = layer.get_value(_edit_position(layer, event))
+    coordinates = _edit_position(layer, event)
+    value = layer.get_value(coordinates)
     layer._moving_value = copy(value)
     shape_under_cursor, vertex_under_cursor = value
     if vertex_under_cursor is None or layer.mode == Mode.SELECT:
@@ -121,7 +122,7 @@ def _select(layer: Shapes, event: MouseEvent) -> Generator[None, None, None]:
 
     # Set _drag_start value here to prevent an offset when mouse_move happens
     # https://github.com/napari/napari/pull/4999
-    _set_drag_start(layer, _edit_position(layer, event))
+    _set_drag_start(layer, coordinates)
     yield
 
     # on move
@@ -168,11 +169,7 @@ def _select(layer: Shapes, event: MouseEvent) -> Generator[None, None, None]:
         layer.selected_data = layer._data_view.shapes_in_box(layer._drag_box)
         layer._is_selecting = False
 
-    layer._is_moving = False
-    layer._drag_start = None
-    layer._drag_box = None
-    layer._fixed_vertex = None
-    layer._moving_value = (None, None)
+    layer._reset_drag()
     layer._set_highlight()
 
     if update_thumbnail:
@@ -347,10 +344,15 @@ def initiate_polygon_draw(
     layer._set_editing(True)
     layer._is_creating = True
     data = np.array([coordinates, coordinates])
-    layer.add(data, shape_type='path', gui=True)
-    layer._value = (layer.nshapes - 1, 1)
-    layer._moving_value = copy(layer._value)
-    layer.selected_data = Selection({layer.nshapes - 1})
+    try:
+        layer.add(data, shape_type='path', gui=True)
+        layer._value = (layer.nshapes - 1, 1)
+        layer._moving_value = copy(layer._value)
+        layer.selected_data = Selection({layer.nshapes - 1})
+    except Exception:
+        layer._is_creating = False
+        layer._set_editing(False)
+        raise
 
 
 def add_path_polygon_lasso(
@@ -418,7 +420,7 @@ def add_vertex_to_path(
     """
     vertices = layer._data_view.shapes[index].data
     vertices = np.concatenate((vertices, [coordinates]), axis=0)
-    value = layer.get_value(_edit_position(layer, event))
+    value = layer.get_value(coordinates)
     # If there was no move event between two clicks value[1] is None
     # and needs to be taken care of.
     if value[1] is None:

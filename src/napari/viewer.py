@@ -132,7 +132,8 @@ class Viewer(ViewerModel):
             If a tracked slicing task does not finish within the timeout.
         RuntimeError
             If called outside the Qt viewer's thread or from a callback
-            during slice submission or application.
+            during slice submission or application. Also raised if pending
+            slices need a Shapes edit to finish before they can be displayed.
 
         .. versionadded:: 0.11.0
         """
@@ -264,6 +265,9 @@ class Viewer(ViewerModel):
         flash: bool = False,
     ) -> ScreenshotArray:
         """Take currently displayed screen and convert to an image array.
+
+        During a Shapes edit, capture the visible preview without waiting
+        for a pending change of plane.
 
         Parameters
         ----------

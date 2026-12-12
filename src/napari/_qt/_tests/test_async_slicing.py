@@ -20,8 +20,15 @@ from napari._vispy.layers.vectors import (
     generate_vector_meshes_2D,
 )
 from napari.layers import Image, Layer, Points, Vectors
+from napari.layers.shapes._shapes_key_bindings import finish_drawing_shape
 from napari.settings import get_settings
+from napari.utils._test_utils import read_only_mouse_event
 from napari.utils.events import Event, EventEmitter
+from napari.utils.interactions import (
+    mouse_move_callbacks,
+    mouse_press_callbacks,
+    mouse_release_callbacks,
+)
 from napari.utils.notifications import notification_manager
 
 
@@ -1285,3 +1292,290 @@ def wait_until_vispy_vectors_data_equal(
         np.testing.assert_array_equal(faces, exp_faces)
 
     qtbot.waitUntil(assert_vispy_vectors_data_equal)
+
+
+@pytest.fixture
+def shapes_scene(_enable_async, make_napari_viewer):
+    viewer = make_napari_viewer()
+    data = GatedData(
+        np.broadcast_to(np.arange(3)[:, None, None], (3, 40, 40)).copy()
+    )
+    rectangle = np.array([[0, 2, 2], [0, 2, 8], [0, 8, 8], [0, 8, 2]])
+    with viewer._layer_slicer.force_sync():
+        image = viewer.add_image(data, contrast_limits=(0, 2), rgb=False)
+        layer = viewer.add_shapes(
+            [rectangle + [z, 0, 0] for z in range(3)],
+            shape_type='rectangle',
+            features={'label': ['first', 'second', 'third']},
+            text='label',
+        )
+        viewer.dims.set_current_step(0, 0)
+    data.read_started.clear()
+    return viewer, image, layer
+
+
+def _deliver_during_edit(viewer):
+    viewer._layer_slicer.wait_until_idle(timeout=5)
+    QCoreApplication.processEvents()
+
+
+def test_shapes_drag_during_image_read(shapes_scene):
+    viewer, image, layer = shapes_scene
+    qt_viewer = viewer.window._qt_viewer
+    layer.mode = 'add_rectangle'
+    with image.data.lock:
+        viewer.dims.set_current_step(0, 1)
+        assert image.data.read_started.wait(5)
+        assert not layer.loaded
+        mouse_press_callbacks(
+            layer,
+            read_only_mouse_event(type='mouse_press', position=(1, 12, 12)),
+        )
+        with pytest.raises(RuntimeError, match='Finish the Shapes edit'):
+            viewer.wait_until_idle(timeout=0)
+        viewer.screenshot(flash=False)
+    _deliver_during_edit(viewer)
+    viewer.dims.set_current_step(0, 2)
+    _deliver_during_edit(viewer)
+    layer.events.reload(layer=layer)
+    _deliver_during_edit(viewer)
+    mouse_move_callbacks(
+        layer,
+        read_only_mouse_event(
+            type='mouse_move', position=(2, 22, 24), is_dragging=True
+        ),
+    )
+    assert image._slice.image.raw[0, 0] == 0
+    assert layer._data_view.slice_key[0] == 0
+    np.testing.assert_array_equal(layer.data[-1][:, 0], 0)
+    np.testing.assert_allclose(layer.data[-1][2], [0, 22, 24])
+    visual = qt_viewer.layer_to_visual[layer].node.shape_faces
+    np.testing.assert_allclose(
+        visual.mesh_data.get_vertices(),
+        layer._data_view._mesh.vertices[:, ::-1],
+    )
+    assert not qt_viewer.canvas.events.draw.blocked()
+    assert len(qt_viewer._deferred_slices[0]) == 2
+    with pytest.raises(RuntimeError, match='Finish the Shapes edit'):
+        viewer.wait_until_idle()
+    mouse_release_callbacks(
+        layer,
+        read_only_mouse_event(type='mouse_release', position=(2, 22, 24)),
+    )
+    assert image._slice.image.raw[0, 0] == layer._data_view.slice_key[0] == 2
+    np.testing.assert_array_equal(layer._view_text, ['third'])
+    assert layer.loaded
+    assert image.loaded
+    assert qt_viewer._deferred_slices is None
+
+
+@pytest.mark.parametrize(
+    'finish', ['escape', 'hide', 'remove', 'switch', 'layout', 'lost']
+)
+def test_shapes_interrupted_edit(shapes_scene, finish):
+    viewer, image, layer = shapes_scene
+    layer.mode = 'add_rectangle'
+    mouse_press_callbacks(
+        layer, read_only_mouse_event(type='mouse_press', position=(0, 12, 12))
+    )
+    viewer.dims.set_current_step(0, 1)
+    _deliver_during_edit(viewer)
+    assert image._slice.image.raw[0, 0] == 0
+    if finish == 'escape':
+        finish_drawing_shape(layer)
+    elif finish == 'hide':
+        layer.visible = False
+    elif finish == 'remove':
+        viewer.layers.remove(layer)
+    elif finish == 'switch':
+        viewer.layers.selection.active = image
+    elif finish == 'layout':
+        viewer.dims.order = (0, 2, 1)
+        assert layer._slice_input.order == (0, 2, 1)
+    else:
+        next(iter(layer._mouse_drag_gen.values())).close()
+    viewer.wait_until_idle(timeout=5)
+    assert image._slice.image.raw[0, 0] == 1
+    assert layer.loaded
+    assert image.loaded
+    assert not layer._is_editing
+    assert viewer.window._qt_viewer._deferred_slices is None
+
+
+def test_shapes_accept_live_data_and_transform(shapes_scene, monkeypatch):
+    viewer, image, layer = shapes_scene
+    with image.data.lock:
+        viewer.dims.set_current_step(0, 2)
+        assert image.data.read_started.wait(5)
+        layer.remove([0])
+        layer.face_color = ['red', 'green']
+        layer.translate = (1, 0, 0)
+        layer.selected_data = {0}
+        assert not layer.loaded
+        assert layer._data_view.slice_key[0] == 0
+
+    gathers = []
+    gather = layer._data_view._update_displayed_triangles
+
+    def record(order):
+        gathers.append(threading.current_thread())
+        gather(order)
+
+    monkeypatch.setattr(
+        layer._data_view, '_update_displayed_triangles', record
+    )
+    viewer.wait_until_idle(timeout=5)
+    assert gathers == [threading.current_thread()]
+    assert image._slice.image.raw[0, 0] == 2
+    assert layer._data_view.slice_key[0] == 1
+    np.testing.assert_array_equal(layer._view_indices, [0])
+    np.testing.assert_array_equal(layer._view_text, ['second'])
+    np.testing.assert_allclose(layer.face_color[0], [1, 0, 0, 1])
+    assert layer._selected_box is not None
+
+
+def test_shapes_polygon_across_clicks(shapes_scene):
+    viewer, image, layer = shapes_scene
+    layer.scale = (2, 2, 2)
+    layer.translate = (0, 2, 2)
+    viewer.wait_until_idle(timeout=5)
+    layer.mode = 'add_polygon'
+    for z, y, x in [(0, 12, 12), (2, 12, 22), (2, 22, 22)]:
+        viewer.dims.set_current_step(0, z)
+        _deliver_during_edit(viewer)
+        for callback, kind in [
+            (mouse_move_callbacks, 'mouse_move'),
+            (mouse_press_callbacks, 'mouse_press'),
+            (mouse_release_callbacks, 'mouse_release'),
+        ]:
+            callback(
+                layer,
+                read_only_mouse_event(
+                    type=kind, position=(z, y, x), pos=np.array([x, y])
+                ),
+            )
+        assert image._slice.image.raw[0, 0] == 0
+    finish_drawing_shape(layer)
+    np.testing.assert_allclose(
+        layer.data[-1], [[0, 5, 5], [0, 5, 10], [0, 10, 10]]
+    )
+    assert layer._data_view.slice_key[0] == 1
+    assert image._slice.image.raw[0, 0] == 2
+
+
+def test_shapes_selection_with_failed_image(shapes_scene, monkeypatch):
+    viewer, image, layer = shapes_scene
+    layer.mode = 'select'
+    layer.scale_factor = 0.01
+    mouse_press_callbacks(
+        layer, read_only_mouse_event(type='mouse_press', position=(0, 5, 5))
+    )
+    errors = []
+
+    def fail_read(self, key):
+        raise RuntimeError('image unavailable')
+
+    monkeypatch.setattr(GatedData, '__getitem__', fail_read)
+    monkeypatch.setattr(
+        notification_manager,
+        'receive_error',
+        lambda typ, err, tb: errors.append(str(err)),
+    )
+    viewer.dims.set_current_step(0, 1)
+    _deliver_during_edit(viewer)
+    assert errors == ['image unavailable']
+    assert image.loaded
+    assert not layer.loaded
+    assert layer._data_view.slice_key[0] == 0
+    mouse_move_callbacks(
+        layer,
+        read_only_mouse_event(
+            type='mouse_move', position=(1, 9, 9), is_dragging=True
+        ),
+    )
+    mouse_release_callbacks(
+        layer, read_only_mouse_event(type='mouse_release', position=(1, 9, 9))
+    )
+    np.testing.assert_allclose(layer.data[0][0], [0, 6, 6])
+    assert layer.loaded
+    assert layer._data_view.slice_key[0] == 1
+    assert image._slice.image.raw[0, 0] == 0
+
+
+@pytest.mark.parametrize('delivered', [True, False])
+def test_shapes_shutdown_during_drag(shapes_scene, delivered):
+    viewer, image, layer = shapes_scene
+    layer.mode = 'add_line'
+    mouse_press_callbacks(
+        layer, read_only_mouse_event(type='mouse_press', position=(0, 12, 12))
+    )
+    viewer.dims.set_current_step(0, 1)
+    if delivered:
+        _deliver_during_edit(viewer)
+    viewer.close()
+    assert image.loaded
+    assert layer.loaded
+    assert not layer._is_editing
+
+
+def test_shapes_mixed_dimensions_and_stale_layout(shapes_scene):
+    viewer, image, layer = shapes_scene
+    overlay = viewer.add_shapes(
+        [np.array([[2, 2], [4, 4]])], shape_type='line'
+    )
+    viewer.wait_until_idle(timeout=5)
+    viewer.dims.set_current_step(0, 1)
+    viewer._layer_slicer.wait_until_idle(timeout=5)
+    assert not layer.loaded
+    viewer.dims.ndisplay = 3
+    assert layer._data_view._mesh.vertices.shape[1] == 3
+    assert layer.loaded
+    viewer.wait_until_idle(timeout=5)
+    assert layer._slice_input.ndisplay == 3
+    assert overlay._slice_input.ndisplay == 3
+    np.testing.assert_array_equal(layer._view_indices, [0, 1, 2])
+    np.testing.assert_array_equal(overlay._view_indices, [0])
+    viewer.dims.ndisplay = 2
+    viewer.dims.set_current_step(0, 2)
+    viewer.wait_until_idle(timeout=5)
+    assert image._slice.image.raw[0, 0] == layer._data_view.slice_key[0] == 2
+    np.testing.assert_array_equal(overlay._view_indices, [0])
+
+
+@pytest.mark.parametrize('action', ['hide', 'remove'])
+def test_shapes_discard_held_sibling(shapes_scene, action):
+    viewer, image, layer = shapes_scene
+    layer.mode = 'select'
+    mouse_press_callbacks(
+        layer, read_only_mouse_event(type='mouse_press', position=(0, 5, 5))
+    )
+    viewer.dims.set_current_step(0, 1)
+    _deliver_during_edit(viewer)
+    assert not image.loaded
+    if action == 'hide':
+        image.visible = False
+    else:
+        viewer.layers.remove(image)
+    assert image.loaded
+    assert image._slice.image.raw[0, 0] == 0
+    mouse_release_callbacks(
+        layer, read_only_mouse_event(type='mouse_release', position=(1, 5, 5))
+    )
+    viewer.wait_until_idle(timeout=5)
+    assert layer.loaded
+    assert layer._data_view.slice_key[0] == 1
+
+
+def test_shapes_wait_allows_current_image_reload(shapes_scene):
+    viewer, image, layer = shapes_scene
+    layer.mode = 'select'
+    mouse_press_callbacks(
+        layer, read_only_mouse_event(type='mouse_press', position=(0, 5, 5))
+    )
+    image.refresh()
+    viewer.wait_until_idle(timeout=5)
+    assert image.loaded
+    assert layer._is_editing
+    mouse_release_callbacks(
+        layer, read_only_mouse_event(type='mouse_release', position=(0, 5, 5))
+    )
