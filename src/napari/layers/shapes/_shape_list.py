@@ -3,7 +3,7 @@ from collections.abc import Generator, Iterable, Sequence
 from contextlib import contextmanager
 from functools import cached_property, wraps
 from itertools import repeat
-from typing import Literal, TypedDict
+from typing import Literal, NamedTuple, TypedDict
 
 import numpy as np
 import numpy.typing as npt
@@ -17,10 +17,10 @@ from napari.layers.shapes.shape_types import (
     CoordinateDtype,
     IndexArray,
     IndexDtype,
+    PackedTriangleArray,
     ShapeColor,
     ShapeColorArray,
     ShapeColorDtype,
-    TriangleArray,
     TriangleDtype,
     ZOrderArray,
     ZOrderDtype,
@@ -45,14 +45,8 @@ class MeshArrayDict(TypedDict):
     vertices : CoordinateArray
         array of shape vertices
     mesh_vertices : CoordinateArray
-        array of face triangulation vertices.
-    mesh_vertices_centers : CoordinateArray
-        array of face triangulation vertices centers.
-        It is required for update of edges triangulation.
-    mesh_vertices_offsets : CoordinateArray
-        array of face triangulation vertices offsets.
-        It is required for update of edges triangulation.
-    mesh_triangles : TriangleArray
+        Face and edge vertices with the edge width applied.
+    mesh_triangles : PackedTriangleArray
         array of triangles in mesh.
     mesh_triangles_colors : ShapeColorArray
         colors of triangles in mesh.
@@ -68,10 +62,7 @@ class MeshArrayDict(TypedDict):
     vertices: CoordinateArray  # vertices of shapes
 
     mesh_vertices: CoordinateArray
-    mesh_vertices_centers: CoordinateArray
-    mesh_vertices_offsets: CoordinateArray
-
-    mesh_triangles: TriangleArray
+    mesh_triangles: PackedTriangleArray
     mesh_triangles_colors: ShapeColorArray
 
     vertices_index: IndexArray  # offset of vertices for each shape
@@ -81,7 +72,49 @@ class MeshArrayDict(TypedDict):
     mesh_vertices_index: IndexArray  # offset of mesh vertices for each shape
 
 
+class _SliceMetadata(NamedTuple):
+    """Rounded hidden bounds and used row counts in layer order."""
+
+    keys: np.ndarray[tuple[int, Literal[2], int], np.dtype[np.int64]]
+    triangle_counts: IndexArray
+    vertex_counts: IndexArray
+
+
+class _ShapeBounds(NamedTuple):
+    """Unpadded bounds in data axis order and edge widths in layer order."""
+
+    data: np.ndarray
+    widths: npt.NDArray[np.float64]
+    displayed_axes: tuple[int, ...] | None
+
+
 _SizeInformation = tuple[int, int, int, int, int]
+
+
+class _BatchStart(NamedTuple):
+    vertices: int
+    mesh_vertices: int
+    triangles: int
+
+
+_INT32_MAX = np.iinfo(np.int32).max
+
+
+def _index_dtype(end: int) -> type[np.int32] | type[np.int64]:
+    """The exclusive end also has to fit in the offset table."""
+    return np.int32 if end <= _INT32_MAX else np.int64
+
+
+def _append_offset(offsets: IndexArray, end: int) -> IndexArray:
+    return np.append(offsets, np.asarray(end, dtype=_index_dtype(end)))
+
+
+def _grow_offsets(offsets: IndexArray, index: int, growth: int) -> IndexArray:
+    """Check the new end in Python integers before shifting the suffix."""
+    if int(offsets[-1]) + growth > _INT32_MAX:
+        offsets = offsets.astype(np.int64, copy=False)
+    offsets[index + 1 :] += growth
+    return offsets
 
 
 def _ensure_color_arrays(shapes, face_colors=None, edge_colors=None):
@@ -167,7 +200,7 @@ def _calculate_array_sizes(shapes: Iterable[Shape]) -> _SizeInformation:
 
 
 def _preallocate_arrays(
-    shapes: Sequence[Shape], sizes: _SizeInformation
+    shapes: Sequence[Shape], sizes: _SizeInformation, start: _BatchStart
 ) -> MeshArrayDict:
     """Preallocate arrays for storing shape data.
 
@@ -179,6 +212,8 @@ def _preallocate_arrays(
         Tuple containing sizes for preallocation:
         (n_vertices, n_indices, n_mesh_vertices,
         n_face_tri, n_edge_tri)
+    start : _BatchStart
+        Packed lengths before adding this batch.
 
     Returns
     -------
@@ -194,22 +229,22 @@ def _preallocate_arrays(
 
     z_index = np.empty(n_shapes, dtype=np.int32)
 
-    vertices_index = np.empty(n_shapes, dtype=IndexDtype)
-    mesh_triangles_index = np.empty(n_shapes, dtype=IndexDtype)
-    mesh_vertices_index = np.empty(n_shapes, dtype=IndexDtype)
+    total_triangles = n_face_tri + n_edge_tri
+    # A triangle addresses mesh vertices, not rows in the triangle array.
+    vertex_dtype = _index_dtype(start.mesh_vertices + n_mesh_vertices)
+    vertices_index = np.empty(
+        n_shapes, dtype=_index_dtype(start.vertices + n_vertices)
+    )
+    mesh_triangles_index = np.empty(
+        n_shapes, dtype=_index_dtype(start.triangles + total_triangles)
+    )
+    mesh_vertices_index = np.empty(n_shapes, dtype=vertex_dtype)
 
     vertices = np.empty((n_vertices, dim), dtype=CoordinateDtype)
 
     mesh_vertices = np.empty((n_mesh_vertices, dim), dtype=CoordinateDtype)
-    mesh_vertices_centers = np.empty(
-        (n_mesh_vertices, dim), dtype=CoordinateDtype
-    )
-    mesh_vertices_offsets = np.empty(
-        (n_mesh_vertices, dim), dtype=CoordinateDtype
-    )
 
-    total_triangles = n_face_tri + n_edge_tri
-    mesh_triangles = np.empty((total_triangles, 3), dtype=TriangleDtype)
+    mesh_triangles = np.empty((total_triangles, 3), dtype=vertex_dtype)
     mesh_triangles_colors = np.empty(
         (total_triangles, 4), dtype=ShapeColorDtype
     )
@@ -218,8 +253,6 @@ def _preallocate_arrays(
         'z_index': z_index,
         'vertices': vertices,  # pyrefly: ignore [bad-assignment]
         'mesh_vertices': mesh_vertices,  # pyrefly: ignore [bad-assignment]
-        'mesh_vertices_centers': mesh_vertices_centers,  # pyrefly: ignore [bad-assignment]
-        'mesh_vertices_offsets': mesh_vertices_offsets,  # pyrefly: ignore [bad-assignment]
         'mesh_triangles': mesh_triangles,  # pyrefly: ignore [bad-assignment]
         'mesh_triangles_colors': mesh_triangles_colors,  # pyrefly: ignore [bad-assignment]
         'vertices_index': vertices_index,
@@ -228,10 +261,31 @@ def _preallocate_arrays(
     }
 
 
+def _write_triangles(
+    triangles: np.ndarray, shape: Shape, vertex_start: int
+) -> None:
+    """Offset local triangle indices in the packed vertex index dtype.
+
+    Triangulators use different integer types. The packed vertex count
+    bounds every valid index, including the offset of the edge vertices.
+    """
+    mid = shape.face_triangles_count
+    np.add(
+        shape._face_triangles,
+        vertex_start,
+        dtype=triangles.dtype,
+        out=triangles[:mid],
+    )
+    np.add(
+        shape._edge_triangles,
+        vertex_start + shape.face_vertices_count,
+        dtype=triangles.dtype,
+        out=triangles[mid:],
+    )
+
+
 def _fill_arrays(
-    start_mesh_index: int,
-    start_triangle_index: int,
-    start_vertices_index: int,
+    start: _BatchStart,
     shapes: Iterable[Shape],
     face_colors: np.ndarray,
     edge_colors: np.ndarray,
@@ -241,11 +295,8 @@ def _fill_arrays(
 
     Parameters
     ----------
-    start_mesh_index : int
-        The number of mesh vertices in the shape list before adding these
-        shapes.
-    start_triangle_index : int
-        The number of mesh triangles in the shape list before adding these
+    start : _BatchStart
+        Packed lengths before adding this batch.
     shapes : iterable of Shape
         Each Shape must be a subclass of Shape
     face_colors : np.ndarray
@@ -257,10 +308,7 @@ def _fill_arrays(
     """
     z_index = arrays['z_index']
     vertices = arrays['vertices']
-    # index = arrays['index']
     mesh_vertices = arrays['mesh_vertices']
-    mesh_vertices_centers = arrays['mesh_vertices_centers']
-    mesh_vertices_offsets = arrays['mesh_vertices_offsets']
 
     mesh_triangles = arrays['mesh_triangles']
     mesh_triangles_colors = arrays['mesh_triangles_colors']
@@ -281,81 +329,44 @@ def _fill_arrays(
         vertices_ = shape.data_displayed
         n_vertices = len(vertices_)
 
-        vertices_index[i] = start_vertices_index + vertices_offset + n_vertices
-        mesh_triangles_index[i] = (
-            start_triangle_index + triangles_offset + shape.triangles_count
-        )
-        mesh_vertices_index[i] = (
-            start_mesh_index + mesh_vertices_offset + shape.vertices_count
-        )
+        vertices_index[i] = start.vertices + vertices_offset + n_vertices
+        triangle_end = triangles_offset + shape.triangles_count
+        vertex_end = mesh_vertices_offset + shape.vertices_count
+        mesh_triangles_index[i] = start.triangles + triangle_end
+        mesh_vertices_index[i] = start.mesh_vertices + vertex_end
 
         # Store vertices data and update vertices offset
         vertices[vertices_offset : vertices_offset + n_vertices] = vertices_
         vertices_offset += n_vertices
 
-        # Add faces to mesh
-        face_vertices = shape._face_vertices
-        n_face_vertices = len(face_vertices)
-
-        face_vertices_slice = slice(
-            mesh_vertices_offset, mesh_vertices_offset + n_face_vertices
+        # Pack each shape's faces before its edges.
+        edge_start = mesh_vertices_offset + shape.face_vertices_count
+        mesh_vertices[mesh_vertices_offset:edge_start] = shape._face_vertices
+        mesh_vertices[edge_start:vertex_end] = (
+            shape._edge_vertices + shape.edge_width * shape._edge_offsets
         )
 
-        mesh_vertices[face_vertices_slice] = face_vertices
-        mesh_vertices_centers[face_vertices_slice] = face_vertices
-        mesh_vertices_offsets[face_vertices_slice] = (
-            0  # no shift for face vertices
+        _write_triangles(
+            mesh_triangles[triangles_offset:triangle_end],
+            shape,
+            start.mesh_vertices + mesh_vertices_offset,
         )
+        edge_start = triangles_offset + shape.face_triangles_count
+        mesh_triangles_colors[triangles_offset:edge_start] = face_color
+        mesh_triangles_colors[edge_start:triangle_end] = edge_color
+        mesh_vertices_offset = vertex_end
+        triangles_offset = triangle_end
 
-        # Store face triangles
-        face_triangles = (
-            shape._face_triangles + start_mesh_index + mesh_vertices_offset
-        )
-        n_face_triangles = len(face_triangles)
-        face_triangles_slice = slice(
-            triangles_offset, triangles_offset + n_face_triangles
-        )
-        mesh_triangles[face_triangles_slice] = face_triangles
 
-        # Create and store face triangles colors
-        mesh_triangles_colors[face_triangles_slice] = face_color
-
-        # Update offsets
-        mesh_vertices_offset += n_face_vertices
-        triangles_offset += n_face_triangles
-
-        # Add edges to mesh
-
-        # Calculate edge vertices
-        edge_vertices = shape._edge_vertices
-        edge_offsets = shape._edge_offsets
-        n_edge_vertices = len(edge_vertices)
-
-        # Store edge vertices
-        curr_vertices = edge_vertices + shape.edge_width * edge_offsets
-        edge_vertices_slice = slice(
-            mesh_vertices_offset, mesh_vertices_offset + n_edge_vertices
-        )
-        mesh_vertices[edge_vertices_slice] = curr_vertices
-        mesh_vertices_centers[edge_vertices_slice] = edge_vertices
-        mesh_vertices_offsets[edge_vertices_slice] = edge_offsets
-
-        # Store edge triangles
-        edge_triangles = (
-            shape._edge_triangles + start_mesh_index + mesh_vertices_offset
-        )
-        n_edge_triangles = len(edge_triangles)
-        edge_triangles_slice = slice(
-            triangles_offset, triangles_offset + n_edge_triangles
-        )
-        mesh_triangles[edge_triangles_slice] = edge_triangles
-
-        # Create and store edge triangles colors
-        mesh_triangles_colors[edge_triangles_slice] = edge_color
-
-        # Update offsets
-        mesh_vertices_offset += n_edge_vertices
-        triangles_offset += n_edge_triangles
+def _append_packed(current: np.ndarray, batch: np.ndarray) -> np.ndarray:
+    """Reuse a freshly packed batch when concatenation would only copy it."""
+    if (
+        len(current) == 0
+        and current.dtype == batch.dtype
+        and current.shape[1:] == batch.shape[1:]
+    ):
+        return batch
+    return np.concatenate((current, batch))
 
 
 def _batch_dec(meth):
@@ -428,7 +439,7 @@ class ShapeList:
     ) -> None:
         self._ndisplay = ndisplay
         self.shapes: list[Shape] = []
-        self._displayed = np.array([])
+        self._displayed = np.empty(0, dtype=bool)
         self._slice_key = np.array([])
         self.displayed_vertices = np.array([], dtype=CoordinateDtype)
         self.displayed_vertices_to_shape_num = np.array([], dtype=IndexDtype)
@@ -484,45 +495,26 @@ class ShapeList:
         return slice(start, start + shape.triangles_count)
 
     @staticmethod
-    def _slicess_to_array(slices: Sequence[slice]) -> np.ndarray:
-        count = sum(r.stop - r.start for r in slices)
-        res = np.empty(count, dtype=np.int64)
-        begin = 0
-        for r in slices:
-            end = begin + (r.stop - r.start)
-            res[begin:end] = np.arange(r.start, r.stop)
-            begin = end
-        return res
-
-    def _mesh_triangles_range_seq(
-        self, shape_indexes: IndexArray
+    def _active_rows(
+        starts: IndexArray, counts: IndexArray
     ) -> np.ndarray | slice:
-        """Return the range of mesh triangles for a sequence of shape indexes."""
-        if (
-            shape_indexes[-1] - shape_indexes[0] == len(shape_indexes) - 1
-        ):  # If the sequence is continuous, return a range
-            start = self._mesh.triangles_index[shape_indexes[0]]
-            end = self._mesh.triangles_index[shape_indexes[-1]]
-            end_shape = self.shapes[shape_indexes[-1]]
-            return slice(start, end + end_shape.triangles_count)
-        # If the sequence is not continuous, return a numpy array
-        ranges = [self._mesh_triangles_slice(i) for i in shape_indexes]
-        return self._slicess_to_array(ranges)
+        """Select used rows in shape order, skipping padding left by edits."""
+        if not len(starts):
+            return slice(0, 0)
+        if np.all(starts[1:] == starts[:-1] + counts[:-1]):
+            return slice(starts[0], starts[-1] + counts[-1])
 
-    def _vertices_range_seq(
-        self, shape_indexes: IndexArray
-    ) -> np.ndarray | slice:
-        """Return the range of vertices for a sequence of shape indexes."""
-        if (
-            shape_indexes[-1] - shape_indexes[0] == len(shape_indexes) - 1
-        ):  # If the sequence is continuous, return a range
-            start = self._vertices_index[shape_indexes[0]]
-            end = self._vertices_index[shape_indexes[-1]]
-            end_shape = self.shapes[shape_indexes[-1]]
-            return slice(start, end + end_shape.data_displayed.shape[0])
-        # If the sequence is not continuous, return a numpy array
-        slicess = [self._vertices_slice(i) for i in shape_indexes]
-        return self._slicess_to_array(slicess)
+        # Shift each run of consecutive output rows to its physical start.
+        ends = np.cumsum(counts, dtype=np.intp)
+        offsets = starts - (ends - counts)
+        return np.arange(ends[-1]) + np.repeat(offsets, counts)
+
+    @staticmethod
+    def _gather(source: np.ndarray, rows: np.ndarray | slice) -> np.ndarray:
+        """Keep adjacent rows as a view and copy scattered rows with take."""
+        if isinstance(rows, slice):
+            return source[rows]
+        return source.take(rows, axis=0)
 
     def _mesh_triangles_slice_available(self, shape_index: int) -> slice:
         """Return the available slice of mesh triangles for a given shape index."""
@@ -631,6 +623,56 @@ class ShapeList:
         """(N, 2, P) array: slice key for each shape."""
         return np.array([s.slice_key for s in self.shapes])
 
+    @cached_property
+    def _slice_metadata(self) -> _SliceMetadata:
+        """Reuse across slice changes, including when no shapes are visible."""
+        return _SliceMetadata(
+            self.slice_keys,
+            np.fromiter(
+                (s.triangles_count for s in self.shapes),
+                dtype=self._mesh.triangles_index.dtype,
+                count=len(self.shapes),
+            ),
+            np.fromiter(
+                (len(s.data_displayed) for s in self.shapes),
+                dtype=self._vertices_index.dtype,
+                count=len(self.shapes),
+            ),
+        )
+
+    @cached_property
+    def _bounds(self) -> _ShapeBounds:
+        """Share full-dimensional bounds between the layer extent and picks."""
+        axes = tuple(self.shapes[0].dims_displayed) if self.shapes else ()
+        # A standalone ShapeList can contain shapes with different projections.
+        same_axes = all(tuple(s.dims_displayed) == axes for s in self.shapes)
+        return _ShapeBounds(
+            np.array([s._bounding_box for s in self.shapes]),
+            np.fromiter(
+                (s.edge_width for s in self.shapes),
+                dtype=float,
+                count=len(self.shapes),
+            ),
+            axes if same_axes else None,
+        )
+
+    def _update_bounds(self, index: int) -> None:
+        """Update a single row unless the edit changes the table layout."""
+        if '_bounds' not in self.__dict__:
+            return
+        bounds = self._bounds
+        shape = self.shapes[index]
+        box = shape._bounding_box
+        if (
+            box.shape != bounds.data.shape[1:]
+            or box.dtype != bounds.data.dtype
+            or tuple(shape.dims_displayed) != bounds.displayed_axes
+        ):
+            del self._bounds
+            return
+        bounds.data[index] = box
+        bounds.widths[index] = shape.edge_width
+
     @property
     def shape_types(self) -> list[str]:
         """list of str: shape types for each shape."""
@@ -670,15 +712,55 @@ class ShapeList:
             Should be 'edge' for edge_color or 'face' for face_color.
         """
         n_shapes = len(self.shapes)
-        if not np.array_equal(colors.shape, (n_shapes, 4)):
+        if colors.shape != (n_shapes, 4):
             raise ValueError(
                 f'{attribute}_color must have shape ({n_shapes}, 4)'
             )
 
-        update_method = getattr(self, f'update_{attribute}_colors')
-        indices = np.arange(len(colors))
-        update_method(indices, colors, update=False)
+        if n_shapes:
+            # Assign in one operation so the input can be a view of this array.
+            stored = (
+                self._face_color if attribute == 'face' else self._edge_color
+            )[:n_shapes]
+            stored[:] = colors
+            self._set_mesh_colors(stored, attribute)
         self._update_displayed()
+
+    def _set_mesh_colors(
+        self, colors: ShapeColorArray, attribute: Literal['edge', 'face']
+    ) -> None:
+        """Color the live triangles of every shape in layer order."""
+        mesh = self._mesh
+        starts = mesh.triangles_index[:-1]
+        face_counts = np.fromiter(
+            (shape.face_triangles_count for shape in self.shapes),
+            dtype=mesh.triangles_index.dtype,
+            count=len(colors),
+        )
+        if attribute == 'face':
+            counts = face_counts
+        else:
+            starts = starts + face_counts
+            counts = self._slice_metadata.triangle_counts - face_counts
+
+        # With a uniform layout (e.g. rectangles), broadcast directly into
+        # the packed buffer without expanding the colors per triangle.
+        stride = mesh.triangles_index[1]
+        if len(colors) == 1 or (
+            np.all(np.diff(mesh.triangles_index) == stride)
+            and np.all(face_counts == face_counts[0])
+            and (attribute == 'face' or np.all(counts == counts[0]))
+        ):
+            blocks = mesh.triangles_colors.reshape(len(colors), stride, 4)
+            start = starts[0]
+            blocks[:, start : start + counts[0]] = colors[:, None]
+            return
+
+        # Shapes can have different sizes or unused slots after an edit.
+        for start, stop, color in zip(
+            starts, starts + counts, colors, strict=True
+        ):
+            mesh.triangles_colors[start:stop] = color
 
     @property
     def edge_widths(self) -> list[float]:
@@ -701,50 +783,19 @@ class ShapeList:
         slice_key = np.asarray(slice_key, dtype=float)
         if not np.array_equal(self._slice_key, slice_key):
             self._slice_key = slice_key
-            self._clear_cache()
+            self._clear_view_cache()
             self._update_displayed()
 
-    def _update_displayed_triangles_to_shape_index(
-        self, displayed_indices: IndexArray
-    ) -> None:
-        """Update the displayed triangles to shape index mapping."""
-        if (
-            self._mesh.displayed_triangles_to_shape_index.shape[0]
-            != self._mesh.displayed_triangles.shape[0]
-        ):
-            self._mesh.displayed_triangles_to_shape_index = np.full(
-                self._mesh.displayed_triangles.shape[0], -1, dtype=IndexDtype
-            )
-        shift_idx = 0
-        for i in displayed_indices:
-            begin = self._mesh.triangles_index[i]
-            end = self._mesh.triangles_index[i + 1]
-            elem_num = end - begin
-            self._mesh.displayed_triangles_to_shape_index[
-                shift_idx : shift_idx + elem_num
-            ] = i
-            shift_idx += elem_num
-
-    def _update_displayed_vertices_to_shape_num(
-        self, displayed_indices: IndexArray
-    ) -> None:
-        """Update the displayed vertices to shape index mapping."""
-        if (
-            self.displayed_vertices_to_shape_num.shape[0]
-            != self.displayed_vertices.shape[0]
-        ):
-            self.displayed_vertices_to_shape_num = np.full(
-                self.displayed_vertices.shape[0], -1, dtype=IndexDtype
-            )
-        shift_idx = 0
-        for i in displayed_indices:
-            begin = self._vertices_index[i]
-            end = self._vertices_index[i + 1]
-            elem_num = end - begin
-            self.displayed_vertices_to_shape_num[
-                shift_idx : shift_idx + elem_num
-            ] = i
-            shift_idx += elem_num
+    def _update_displayed_triangles(self, draw_order: IndexArray) -> None:
+        """Use the same rows for drawing, coloring and 3D picking."""
+        mesh = self._mesh
+        counts = self._slice_metadata.triangle_counts[draw_order]
+        rows = self._active_rows(mesh.triangles_index[draw_order], counts)
+        mesh.displayed_triangles = self._gather(mesh.triangles, rows)
+        mesh.displayed_triangles_colors = self._gather(
+            mesh.triangles_colors, rows
+        )
+        mesh.displayed_triangles_to_shape_index = np.repeat(draw_order, counts)
 
     def _update_displayed(self) -> None:
         """Update the displayed data based on the slice key.
@@ -759,45 +810,35 @@ class ShapeList:
             self.__update_displayed_called += 1
             return
 
-        # The list slice key is repeated to check against both the min and
-        # max values stored in the shapes slice key.
-        slice_key = np.array([self.slice_key, self.slice_key])
-
-        # Slice key must exactly match mins and maxs of shape as then the
-        # shape is entirely contained within the current slice.
-        if len(self.shapes) > 0:
-            self._displayed = np.all(
-                np.abs(self.slice_keys - slice_key) < 0.5, axis=(1, 2)
+        # Both rounded endpoints must be strictly within half a slice.
+        keys = self._slice_metadata.keys
+        if not self.shapes:
+            self._displayed = np.empty(0, dtype=bool)
+        elif keys.shape[2] == 1 and self._slice_key.shape == (1,):
+            # Avoid a reduction per shape for the common single hidden axis.
+            z = self._slice_key[0]
+            self._displayed = (np.abs(keys[:, 0, 0] - z) < 0.5) & (
+                np.abs(keys[:, 1, 0] - z) < 0.5
             )
         else:
-            self._displayed = np.array([])
-        disp_indices: IndexArray = np.nonzero(self._displayed)[0]
+            self._displayed = np.all(
+                np.abs(keys - self._slice_key) < 0.5, axis=(1, 2)
+            )
 
-        z_order = self._mesh.triangles_z_order
+        # Filter shapes before expanding them into triangle rows. The packed
+        # mesh is in layer order, which can differ from the drawing order.
+        draw_order = self._z_order[self._displayed[self._z_order]]
+        self._update_displayed_triangles(draw_order)
 
-        triangle_ranges: IndexArray | slice
-        vertices_range: IndexArray | slice
-
-        if disp_indices.size == 0:
-            triangle_ranges = np.array([], dtype=np.int64)  # pyrefly: ignore [bad-assignment]
-            vertices_range = np.array([], dtype=np.int64)  # pyrefly: ignore [bad-assignment]
-        else:
-            triangle_ranges = self._mesh_triangles_range_seq(disp_indices)
-            vertices_range = self._vertices_range_seq(disp_indices)
-
-        self._mesh.displayed_triangles = self._mesh.triangles[
-            z_order[triangle_ranges]
-        ]
-
-        self._update_displayed_triangles_to_shape_index(disp_indices)
-
-        self._mesh.displayed_triangles_colors = self._mesh.triangles_colors[
-            z_order[triangle_ranges]
-        ]
-
-        self.displayed_vertices = self._vertices[vertices_range]
-        self._update_displayed_vertices_to_shape_num(disp_indices)
-        self.displayed_index = self._vertices_index[disp_indices]
+        # Editing handles stay in layer order regardless of stacking.
+        visible = np.flatnonzero(self._displayed).astype(
+            IndexDtype, copy=False
+        )
+        counts = self._slice_metadata.vertex_counts[visible]
+        self.displayed_index = self._vertices_index[visible]
+        rows = self._active_rows(self.displayed_index, counts)
+        self.displayed_vertices = self._gather(self._vertices, rows)
+        self.displayed_vertices_to_shape_num = np.repeat(visible, counts)
 
     def add(
         self,
@@ -908,74 +949,48 @@ class ShapeList:
                 self._edge_color[shape_index, :] = edge_color
 
         vertices_ = shape.data_displayed
-        self._vertices_index = np.append(
-            self._vertices_index,
-            [len(self._vertices) + len(vertices_)],
-            axis=0,
+        self._vertices_index = _append_offset(
+            self._vertices_index, len(self._vertices) + len(vertices_)
         )
-
         self._vertices = np.append(self._vertices, vertices_, axis=0)
 
-        # Add faces to mesh
-        m = len(self._mesh.vertices)
-        vertices = shape._face_vertices
-        self._mesh.vertices_index = np.append(
-            self._mesh.vertices_index,
-            [len(self._mesh.vertices) + shape.vertices_count],
-            axis=0,
+        mesh = self._mesh
+        start = len(mesh.vertices)
+        mesh.vertices_index = _append_offset(
+            mesh.vertices_index, start + shape.vertices_count
         )
-        self._mesh.vertices = np.append(self._mesh.vertices, vertices, axis=0)
-        vertices = shape._face_vertices
-        self._mesh.vertices_centers = np.append(
-            self._mesh.vertices_centers, vertices, axis=0
+        mesh.triangles_index = _append_offset(
+            mesh.triangles_index, len(mesh.triangles) + shape.triangles_count
         )
-        vertices = np.zeros(shape._face_vertices.shape)
-        self._mesh.vertices_offsets = np.append(
-            self._mesh.vertices_offsets, vertices, axis=0
+        triangles = np.empty(
+            (shape.triangles_count, 3), dtype=mesh.vertices_index.dtype
+        )
+        _write_triangles(triangles, shape, start)
+        mesh.triangles = np.concatenate((mesh.triangles, triangles))
+
+        mesh.vertices = np.append(mesh.vertices, shape._face_vertices, axis=0)
+        color_array = np.repeat(
+            [face_color], shape.face_triangles_count, axis=0
+        )
+        mesh.triangles_colors = np.append(
+            mesh.triangles_colors, color_array, axis=0
         )
 
-        triangles = shape._face_triangles + m
-        self._mesh.triangles_index = np.append(
-            self._mesh.triangles_index,
-            [len(self._mesh.triangles) + shape.triangles_count],
-            axis=0,
-        )
-        self._mesh.triangles = np.append(
-            self._mesh.triangles, triangles, axis=0
-        )
-        color_array = np.repeat([face_color], len(triangles), axis=0)
-        self._mesh.triangles_colors = np.append(
-            self._mesh.triangles_colors, color_array, axis=0
-        )
-
-        # Add edges to mesh
-        m = len(self._mesh.vertices)
         vertices = (
             shape._edge_vertices + shape.edge_width * shape._edge_offsets
         )
-        self._mesh.vertices = np.append(self._mesh.vertices, vertices, axis=0)
-        vertices = shape._edge_vertices
-        self._mesh.vertices_centers = np.append(
-            self._mesh.vertices_centers, vertices, axis=0
+        mesh.vertices = np.append(mesh.vertices, vertices, axis=0)
+        color_array = np.repeat(
+            [edge_color], shape.edge_triangles_count, axis=0
         )
-        vertices = shape._edge_offsets
-        self._mesh.vertices_offsets = np.append(
-            self._mesh.vertices_offsets, vertices, axis=0
+        mesh.triangles_colors = np.append(
+            mesh.triangles_colors, color_array, axis=0
         )
 
-        triangles = shape._edge_triangles + m
-        self._mesh.triangles = np.append(
-            self._mesh.triangles, triangles, axis=0
-        )
-        color_array = np.repeat([edge_color], len(triangles), axis=0)
-        self._mesh.triangles_colors = np.append(
-            self._mesh.triangles_colors, color_array, axis=0
-        )
-
+        self._clear_cache()
         if z_refresh:
             # Set z_order
             self._update_z_order()
-        self._clear_cache()
 
     def _extend_meshes(
         self, face_colors, edge_colors, arrays: MeshArrayDict
@@ -991,48 +1006,31 @@ class ShapeList:
         arrays : dict
             Dictionary containing filled arrays
         """
-        z_index = arrays['z_index']
-        vertices = arrays['vertices']
-
-        mesh_vertices = arrays['mesh_vertices']
-        mesh_vertices_centers = arrays['mesh_vertices_centers']
-        mesh_vertices_offsets = arrays['mesh_vertices_offsets']
-
-        mesh_triangles = arrays['mesh_triangles']
-        mesh_triangles_colors = arrays['mesh_triangles_colors']
-
-        vertices_index = arrays['vertices_index']
-        mesh_triangles_index = arrays['mesh_triangles_index']
-        mesh_vertices_index = arrays['mesh_vertices_index']
-
-        # assemble properties
-        self._z_index = np.append(self._z_index, z_index, axis=0)
+        # Only the packed arrays are ours. Per-shape colors may be views
+        # of caller-owned data, even for the first batch.
+        self._z_index = _append_packed(self._z_index, arrays['z_index'])
         self._face_color = np.vstack((self._face_color, face_colors))
         self._edge_color = np.vstack((self._edge_color, edge_colors))
-        self._vertices = np.vstack((self._vertices, vertices))
+        self._vertices = _append_packed(self._vertices, arrays['vertices'])
+
+        mesh = self._mesh
+        mesh.vertices = _append_packed(mesh.vertices, arrays['mesh_vertices'])
+        mesh.triangles = _append_packed(
+            mesh.triangles, arrays['mesh_triangles']
+        )
+        mesh.triangles_colors = _append_packed(
+            mesh.triangles_colors, arrays['mesh_triangles_colors']
+        )
+
+        # Each index array starts with a zero that precedes the first batch.
         self._vertices_index = np.append(
-            self._vertices_index, vertices_index, axis=0
+            self._vertices_index, arrays['vertices_index'], axis=0
         )
-
-        self._mesh.vertices = np.vstack((self._mesh.vertices, mesh_vertices))
-        self._mesh.vertices_centers = np.vstack(
-            (self._mesh.vertices_centers, mesh_vertices_centers)
+        mesh.vertices_index = np.append(
+            mesh.vertices_index, arrays['mesh_vertices_index'], axis=0
         )
-        self._mesh.vertices_offsets = np.vstack(
-            (self._mesh.vertices_offsets, mesh_vertices_offsets)
-        )
-        self._mesh.vertices_index = np.append(
-            self._mesh.vertices_index, mesh_vertices_index, axis=0
-        )
-
-        self._mesh.triangles = np.vstack(
-            (self._mesh.triangles, mesh_triangles)
-        )
-        self._mesh.triangles_index = np.append(
-            self._mesh.triangles_index, mesh_triangles_index, axis=0
-        )
-        self._mesh.triangles_colors = np.vstack(
-            (self._mesh.triangles_colors, mesh_triangles_colors)
+        mesh.triangles_index = np.append(
+            mesh.triangles_index, arrays['mesh_triangles_index'], axis=0
         )
 
     def _add_multiple_shapes(
@@ -1075,14 +1073,14 @@ class ShapeList:
         # Calculate sizes for preallocation
         sizes = _calculate_array_sizes(shapes)
 
-        # Preallocate arrays
-        arrays = _preallocate_arrays(shapes, sizes)
-
-        # Fill pre-allocated arrays with mesh and index data
-        _fill_arrays(
+        start = _BatchStart(
+            len(self._vertices),
             len(self._mesh.vertices),
             len(self._mesh.triangles),
-            len(self._vertices),
+        )
+        arrays = _preallocate_arrays(shapes, sizes, start)
+        _fill_arrays(
+            start,
             shapes,
             face_colors,
             edge_colors,
@@ -1095,14 +1093,15 @@ class ShapeList:
         # Update list of shapes
         self.shapes.extend(shapes)
 
+        self._clear_cache()
         if z_refresh:
             # Set z_order
             self._update_z_order()
-        self._clear_cache()
 
     @_batch_dec
     def remove_all(self) -> None:
         """Removes all shapes"""
+        self._clear_cache()
         self.shapes = []
         self._vertices = np.empty((0, self.ndisplay))  # pyrefly: ignore [bad-assignment]
         self._vertices_index = np.zeros(1, dtype=IndexDtype)
@@ -1124,7 +1123,7 @@ class ShapeList:
     def _update_vertices(self, index: int) -> None:
         shape = self.shapes[index]
         vertices_slice = self._vertices_slice_available(index)
-        curr_vert_count = vertices_slice.stop - vertices_slice.start
+        curr_vert_count = int(vertices_slice.stop - vertices_slice.start)
         if shape.data_displayed.shape[0] == curr_vert_count:
             # If the number of vertices is the same, just update the data
             self._vertices[vertices_slice] = shape.data_displayed
@@ -1144,8 +1143,10 @@ class ShapeList:
             self._vertices = np.concatenate(
                 [before_array, shape.data_displayed, after_array]
             )
-            self._vertices_index[index + 1 :] += (
-                shape.data_displayed.shape[0] - curr_vert_count
+            self._vertices_index = _grow_offsets(
+                self._vertices_index,
+                index,
+                shape.data_displayed.shape[0] - curr_vert_count,
             )
 
     def _update_mesh_triangles(self, index: int) -> None:
@@ -1157,84 +1158,58 @@ class ShapeList:
             Location in list of the shape to be changed.
         """
         shape = self.shapes[index]
-        if index == 0:
-            triangle_shift = 0
-        else:
-            triangle_shift = self._mesh_vertices_slice_available(
-                index - 1
-            ).stop
-        triangles_slice = self._mesh_triangles_slice_available(index)
-        current_triangles_count = triangles_slice.stop - triangles_slice.start
-        new_triangle_count = shape.triangles_count
-        prev_vertices_slice = self._mesh_vertices_slice_available(index)
-        prev_vertices_count = (
-            prev_vertices_slice.stop - prev_vertices_slice.start
+        mesh = self._mesh
+        vertices = self._mesh_vertices_slice_available(index)
+        start = int(vertices.start)
+        # Shrinking leaves padding. Only a larger allocation moves later vertices.
+        vertex_growth = max(
+            0, shape.vertices_count - (int(vertices.stop) - start)
         )
-        new_vertices_count = shape.vertices_count
-        if new_triangle_count <= current_triangles_count:
-            face_slice = slice(
-                triangles_slice.start,
-                triangles_slice.start + shape.face_triangles_count,
+        triangles_slice = self._mesh_triangles_slice_available(index)
+        first = int(triangles_slice.start)
+        stop = int(triangles_slice.stop)
+        end = first + shape.triangles_count
+        dtype = _index_dtype(len(mesh.vertices) + vertex_growth)
+
+        if end > stop:
+            growth = end - stop
+            # Allocate the new rows directly. Shift later triangles in the
+            # destination dtype so the addition cannot wrap before promotion.
+            triangles: PackedTriangleArray = np.empty(
+                (len(mesh.triangles) + growth, 3), dtype=dtype
             )
-            edge_slice = slice(
-                triangles_slice.start + shape.face_triangles_count,
-                triangles_slice.start + shape.triangles_count,
+            triangles[:first] = mesh.triangles[:first]
+            np.add(
+                mesh.triangles[stop:],
+                vertex_growth,
+                dtype=dtype,
+                out=triangles[end:],
             )
-            self._mesh.triangles[face_slice] = (
-                shape._face_triangles + triangle_shift
+            mesh.triangles = triangles
+            mesh.triangles_index = _grow_offsets(
+                mesh.triangles_index, index, growth
             )
-            self._mesh.triangles_colors[face_slice] = self._face_color[index]
-            self._mesh.triangles[edge_slice] = shape._edge_triangles + (
-                triangle_shift + shape.face_vertices_count
+
+            colors: ShapeColorArray = np.empty(
+                (len(triangles), 4),
+                dtype=np.result_type(
+                    mesh.triangles_colors, self._face_color, self._edge_color
+                ),
             )
-            self._mesh.triangles_colors[edge_slice] = self._edge_color[index]
-            if new_triangle_count < current_triangles_count:
-                padding_slice = slice(
-                    triangles_slice.start + shape.triangles_count,
-                    triangles_slice.stop,
-                )
-                self._mesh.triangles[padding_slice] = triangle_shift
-            if new_vertices_count > prev_vertices_count:
-                # Shift triangles indices if more vertices were added
-                self._mesh.triangles[triangles_slice.stop :] += (
-                    new_vertices_count - prev_vertices_count
-                )
+            colors[:first] = mesh.triangles_colors[:first]
+            colors[end:] = mesh.triangles_colors[stop:]
+            mesh.triangles_colors = colors
         else:
-            # there are more triangles in the shape than in the mesh
-            before_array = self._mesh.triangles[: triangles_slice.start]
-            after_array = self._mesh.triangles[triangles_slice.stop :]
-            after_array += new_vertices_count - prev_vertices_count
-            self._mesh.triangles = np.concatenate(
-                [
-                    before_array,
-                    shape._face_triangles + triangle_shift,
-                    shape._edge_triangles
-                    + (triangle_shift + shape.face_vertices_count),
-                    after_array,
-                ]
-            )
-            self._mesh.triangles_index[index + 1 :] += (
-                new_triangle_count - current_triangles_count
-            )
-            # Update triangles colors
-            self._mesh.triangles_colors = np.concatenate(
-                [
-                    self._mesh.triangles_colors[: triangles_slice.start],
-                    np.repeat(
-                        [self._face_color[index]],
-                        shape.face_triangles_count,
-                        axis=0,
-                    ),
-                    np.repeat(
-                        [self._edge_color[index]],
-                        shape.edge_triangles_count,
-                        axis=0,
-                    ),
-                    self._mesh.triangles_colors[triangles_slice.stop :],
-                ]
-            )
-            # Callers that only change geometry rely on this.
-            self._update_z_order()
+            if vertex_growth:
+                mesh.triangles = mesh.triangles.astype(dtype, copy=False)
+                mesh.triangles[stop:] += vertex_growth
+            if end < stop:
+                mesh.triangles[end:stop] = start
+
+        _write_triangles(mesh.triangles[first:end], shape, start)
+        mid = first + shape.face_triangles_count
+        mesh.triangles_colors[first:mid] = self._face_color[index]
+        mesh.triangles_colors[mid:end] = self._edge_color[index]
 
     def remove(self, index: int, renumber: bool = True) -> None:
         """Removes a single shape located at index.
@@ -1277,7 +1252,7 @@ class ShapeList:
         new_vert_counts = np.delete(vert_counts, indices)
         self._vertices_index = np.concatenate(
             ([0], np.cumsum(new_vert_counts))
-        ).astype(IndexDtype)
+        ).astype(self._vertices_index.dtype)
 
         # Remove vertices
         mesh_vert_slices = [
@@ -1293,18 +1268,12 @@ class ShapeList:
         self._mesh.vertices = np.delete(
             self._mesh.vertices, mesh_vert_indices_to_del, axis=0
         )
-        self._mesh.vertices_centers = np.delete(
-            self._mesh.vertices_centers, mesh_vert_indices_to_del, axis=0
-        )
-        self._mesh.vertices_offsets = np.delete(
-            self._mesh.vertices_offsets, mesh_vert_indices_to_del, axis=0
-        )
 
         mesh_vert_counts = np.diff(self._mesh.vertices_index)
         new_mesh_vert_counts = np.delete(mesh_vert_counts, indices)
         self._mesh.vertices_index = np.concatenate(
             ([0], np.cumsum(new_mesh_vert_counts))
-        ).astype(IndexDtype)
+        ).astype(self._mesh.vertices_index.dtype)
 
         # Remove triangles
         mesh_tri_slices = [
@@ -1325,7 +1294,7 @@ class ShapeList:
         new_mesh_tri_counts = np.delete(mesh_tri_counts, indices)
         self._mesh.triangles_index = np.concatenate(
             ([0], np.cumsum(new_mesh_tri_counts))
-        ).astype(IndexDtype)
+        ).astype(self._mesh.triangles_index.dtype)
 
         if renumber:
             for i in indices:
@@ -1352,9 +1321,26 @@ class ShapeList:
             faces and to update the underlying shape vertices
         """
         shape = self.shapes[index]
+        # Refresh the edited row before either the in-place or growth path.
+        self._clear_view_cache()
+        self._update_bounds(index)
+        if face and '_slice_metadata' in self.__dict__:
+            metadata = self._slice_metadata
+            if (
+                metadata.keys.shape[1:] != shape.slice_key.shape
+                or metadata.triangle_counts.dtype
+                != self._mesh.triangles_index.dtype
+                or metadata.vertex_counts.dtype != self._vertices_index.dtype
+            ):
+                del self._slice_metadata
+            else:
+                metadata.keys[index] = shape.slice_key
+                metadata.triangle_counts[index] = shape.triangles_count
+                metadata.vertex_counts[index] = len(shape.data_displayed)
+
         if edge and face:
             shape_slice = self._mesh_vertices_slice_available(index)
-            current_range = shape_slice.stop - shape_slice.start
+            current_range = int(shape_slice.stop - shape_slice.start)
             if current_range < shape.vertices_count:
                 # account for edge width
                 edge_vertices_with_width = (
@@ -1370,69 +1356,37 @@ class ShapeList:
                         self._mesh.vertices[shape_slice.stop :],
                     ]
                 )
-                self._mesh.vertices_centers = np.concatenate(
-                    [
-                        self._mesh.vertices_centers[: shape_slice.start],
-                        shape._face_vertices,
-                        shape._edge_vertices,
-                        self._mesh.vertices_centers[shape_slice.stop :],
-                    ]
-                )
-                self._mesh.vertices_offsets = np.concatenate(
-                    [
-                        self._mesh.vertices_offsets[: shape_slice.start],
-                        np.zeros(
-                            shape._face_vertices.shape,
-                            dtype=shape._face_vertices.dtype,
-                        ),
-                        shape._edge_offsets,
-                        self._mesh.vertices_offsets[shape_slice.stop :],
-                    ]
-                )
                 diff = shape.vertices_count - current_range
-                self._mesh.vertices_index[index + 1 :] += diff
+                self._mesh.vertices_index = _grow_offsets(
+                    self._mesh.vertices_index, index, diff
+                )
                 return
             if current_range > shape.vertices_count:
                 zeros_slice = slice(
                     shape_slice.start + shape.vertices_count, shape_slice.stop
                 )
                 self._mesh.vertices[zeros_slice] = 0
-                self._mesh.vertices_centers[zeros_slice] = 0
-                self._mesh.vertices_offsets[zeros_slice] = 0
 
         if edge:
             indices = self._mesh_vertices_edge_slice(index)
             self._mesh.vertices[indices] = (
                 shape._edge_vertices + shape.edge_width * shape._edge_offsets
             )
-            self._mesh.vertices_centers[indices] = shape._edge_vertices
-            self._mesh.vertices_offsets[indices] = shape._edge_offsets
             self._update_displayed()
 
         if face:
             indices = self._mesh_vertices_face_slice(index)
             self._mesh.vertices[indices] = shape._face_vertices
-            self._mesh.vertices_centers[indices] = shape._face_vertices
             indices = self._vertices_slice(index)
             self._vertices[indices] = shape.data_displayed
             self._update_displayed()
-        self._clear_cache()
 
     @_batch_dec
     def _update_z_order(self) -> None:
-        """Updates the z order of the triangles given the z_index list"""
-        self._z_order = np.argsort(self._z_index, kind='stable')  # pyrefly: ignore [bad-assignment]
-        if len(self._z_order) == 0:
-            self._mesh.triangles_z_order = np.empty(0, dtype=ZOrderDtype)
-        else:
-            idx = self._mesh.triangles_index
-            counts = np.empty(idx.shape, dtype=idx.dtype)
-            counts[:-1] = idx[1:] - idx[:-1]
-            counts[-1] = len(self._mesh.triangles) - idx[-1]
-            triangles_z_order = [
-                np.arange(idx[z], idx[z] + counts[z]) for z in self._z_order
-            ]
-            self._mesh.triangles_z_order = np.concatenate(triangles_z_order)
+        """Order shapes by increasing z index, preserving layer order for ties."""
+        self._z_order = np.argsort(self._z_index, kind='stable').astype(
+            IndexDtype, copy=False
+        )
         self._update_displayed()
 
     @_batch_dec
@@ -1482,7 +1436,6 @@ class ShapeList:
             self._edge_color[index] = edge_color
 
         self.update(index)
-        self._update_z_order()
 
     def update_edge_width(self, index, edge_width) -> None:
         """Updates the edge width of a single shape located at index.
@@ -1582,6 +1535,7 @@ class ShapeList:
         if update:
             self._update_displayed()
 
+    @_batch_dec
     def update_dims_order(self, dims_order) -> None:
         """Updates dimensions order for all shapes.
 
@@ -1590,12 +1544,12 @@ class ShapeList:
         dims_order : (D,) list
             Order that the dimensions are rendered in.
         """
+        self._clear_cache()
         for index in range(len(self.shapes)):
             if self.shapes[index].dims_order != dims_order:
                 shape = self.shapes[index]
                 shape.dims_order = dims_order
                 self.update(index)
-        self._update_z_order()
 
     def update_z_index(self, index, z_index) -> None:
         """Updates the z order of a single shape located at index.
@@ -1703,7 +1657,6 @@ class ShapeList:
         """
         self.shapes[index].transform(transform)
         self.update(index)
-        self._clear_cache()
 
     def outline(
         self, indices: int | Sequence[int]
@@ -1882,14 +1835,16 @@ class ShapeList:
         ]
 
     @cached_property
-    def _visible_shapes(self) -> list[tuple[int, Shape]]:
-        slice_key = np.asarray(self.slice_key)
+    def _visible_shapes_indices(self) -> npt.NDArray[np.intp]:
+        """Layer indices eligible for picking, including spanning shapes."""
+        slice_key = self._slice_key
         if not len(slice_key) or not self.shapes:
-            return list(enumerate(self.shapes))
+            return np.arange(len(self.shapes), dtype=np.intp)
         # This key is a real-valued data coordinate while a shape's is whole
         # slices, so match `_update_displayed`'s half-slice tolerance where the
         # shape does not span, and keep exact containment where it does.
-        lower, upper = self.slice_keys[:, 0], self.slice_keys[:, 1]
+        keys = self._slice_metadata.keys
+        lower, upper = keys[:, 0], keys[:, 1]
         visible = np.all(
             np.where(
                 lower == upper,
@@ -1898,25 +1853,21 @@ class ShapeList:
             ),
             axis=1,
         )
-        return [(i, s) for i, s in enumerate(self.shapes) if visible[i]]
+        return np.flatnonzero(visible)
 
     @cached_property
-    def _bounding_boxes(
-        self,
-    ) -> tuple[
-        np.ndarray[tuple[int, Literal[2, 3]]],
-        np.ndarray[tuple[int, Literal[2, 3]]],
-    ]:
-        data = np.array([s[1].bounding_box for s in self._visible_shapes])
-        if data.size == 0:
-            return np.empty((0, self.ndisplay)), np.empty((0, self.ndisplay))  # pyrefly: ignore [bad-return]
-        return data[:, 0], data[:, 1]
-
-    @cached_property
-    def _visible_shapes_indices(
-        self,
-    ) -> np.ndarray[tuple[int], np.dtype[IndexDtype]]:
-        return np.array([s[0] for s in self._visible_shapes])
+    def _bounding_boxes(self) -> tuple[np.ndarray, np.ndarray]:
+        """Project the pickable shapes and pad by half their edge widths."""
+        indices = self._visible_shapes_indices
+        if not len(indices):
+            return np.empty((0, self.ndisplay)), np.empty((0, self.ndisplay))
+        bounds = self._bounds
+        if bounds.displayed_axes is None:
+            boxes = np.array([self.shapes[i].bounding_box for i in indices])
+            return boxes[:, 0], boxes[:, 1]
+        boxes = bounds.data.take(indices, axis=0)[:, :, bounds.displayed_axes]
+        padding = bounds.widths[indices, None] * 0.5
+        return boxes[:, 0] - padding, boxes[:, 1] + padding
 
     def inside(self, coord):
         """Determines if any shape at given coord by looking inside triangle
@@ -1935,35 +1886,16 @@ class ShapeList:
         """
         if not self.shapes:
             return None
-        bounding_boxes = self._bounding_boxes
-        in_bbox = np.all(
-            (bounding_boxes[0] <= coord) * (bounding_boxes[1] >= coord),
-            axis=1,
-        )
-        inside_indices = np.flatnonzero(in_bbox)
-        if inside_indices.size == 0:
-            return None
-        try:
-            z_index = [
-                self._visible_shapes[i][1].z_index for i in inside_indices
-            ]
-            pos = np.argsort(z_index)
-            return self._visible_shapes[
-                next(
-                    inside_indices[p]
-                    for p in pos[::-1]
-                    if np.any(
-                        inside_triangles(
-                            self._visible_shapes[inside_indices[p]][
-                                1
-                            ]._all_triangles()
-                            - coord
-                        )
-                    )
-                )
-            ][0]
-        except StopIteration:
-            return None
+        lower, upper = self._bounding_boxes
+        in_bbox = np.all((lower <= coord) & (coord <= upper), axis=1)
+        candidates = self._visible_shapes_indices[in_bbox]
+        order = np.argsort(self._z_index[candidates], kind='stable')
+        for index in candidates[order[::-1]]:
+            if np.any(
+                inside_triangles(self.shapes[index]._all_triangles() - coord)
+            ):
+                return int(index)
+        return None
 
     def _inside_3d(self, ray_position: np.ndarray, ray_direction: np.ndarray):
         """Determines if any shape is intersected by a ray by looking inside triangle
@@ -2182,6 +2114,11 @@ class ShapeList:
         return colors
 
     def _clear_cache(self) -> None:
+        """Discard per-shape metadata when the list or display layout changes."""
+        self.__dict__.pop('_slice_metadata', None)
+        self.__dict__.pop('_bounds', None)
+        self._clear_view_cache()
+
+    def _clear_view_cache(self) -> None:
         self.__dict__.pop('_bounding_boxes', None)
-        self.__dict__.pop('_visible_shapes', None)
         self.__dict__.pop('_visible_shapes_indices', None)

@@ -1,9 +1,11 @@
+from functools import cached_property
 from typing import Literal
 
 import numpy as np
 
 from napari.layers.shapes._shapes_models.shape import Shape
 from napari.layers.shapes._shapes_utils import create_box
+from napari.layers.shapes.shape_types import BoxArray
 
 
 class Line(Shape):
@@ -70,12 +72,13 @@ class Line(Shape):
 
         self._update_displayed_data()
 
+    @cached_property
+    def _box(self) -> BoxArray:
+        return create_box(self.data_displayed)  # pyrefly: ignore [bad-argument-type]
+
     def _update_displayed_data(self) -> None:
         """Update the data that is to be displayed."""
         # For path connect every all data
         self._clean_cache()
         self._set_meshes(self.data_displayed, face=False, closed=False)
-        # in this case we have only 2D data (based on docstring)
-        self._box = create_box(self.data_displayed)  # pyrefly: ignore [bad-argument-type]
-
         self.slice_key = self._slice_key_of(self.dims_not_displayed)

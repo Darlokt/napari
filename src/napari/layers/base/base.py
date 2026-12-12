@@ -533,6 +533,8 @@ class Layer(KeymapProvider, MousemapProvider, ABC, metaclass=PostInit):
 
     _modeclass: type[StringEnum] = Mode
     _projectionclass: type[StringEnum] = BaseProjectionMode
+    # Layers with slice-independent bounds can retain their extent on navigation.
+    _extent_depends_on_slice = True
 
     ModeCallable = Callable[
         ['Layer', Event], Generator[None, None, None] | None
@@ -1534,7 +1536,7 @@ class Layer(KeymapProvider, MousemapProvider, ABC, metaclass=PostInit):
                 data_displayed=True,
                 thumbnail=True,
                 highlight=True,
-                extent=True,
+                extent=force or self._extent_depends_on_slice,
             )
 
     def _world_to_layer_dims(

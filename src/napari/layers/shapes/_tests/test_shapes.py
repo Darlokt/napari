@@ -17,6 +17,7 @@ from napari.layers import Shapes
 from napari.layers.base._base_constants import ActionType
 from napari.layers.utils._text_constants import Anchor
 from napari.layers.utils.color_encoding import ConstantColorEncoding
+from napari.settings import get_settings
 from napari.utils._test_utils import (
     validate_all_params_in_docstring,
     validate_kwargs_sorted,
@@ -2290,6 +2291,30 @@ def test_z_index():
         layer.z_index = new_z_indices
 
 
+@pytest.mark.parametrize('async_', [False, True])
+def test_style_updates_keep_displayed_slice(monkeypatch, async_):
+    """Redraw the installed mesh even when another plane has been requested."""
+    square = np.array([[0, 0, 0], [0, 0, 4], [0, 4, 4], [0, 4, 0]])
+    layer = Shapes([square, square + [1, 0, 0]], shape_type='rectangle')
+    layer.selected_data = {0}
+    monkeypatch.setattr(get_settings().experimental, 'async_', async_)
+    layer._slicing_state.set_slice_input_from_dims(
+        Dims(ndim=3, point=(1, 0, 0)), force=True
+    )
+    reloads = Mock()
+    layer.events.reload.connect(reloads)
+    with patch.object(
+        layer, 'set_view_slice', wraps=layer.set_view_slice
+    ) as update:
+        layer.edge_width = 3
+        layer.z_index = [1, 0]
+        layer.move_to_back()
+        layer.move_to_front()
+    update.assert_not_called()
+    reloads.assert_not_called()
+    np.testing.assert_array_equal(layer._view_indices, [0])
+
+
 def test_move_to_front():
     """Test moving shapes to front."""
     np.random.seed(0)
@@ -2403,6 +2428,65 @@ def test_value():
     assert value == (None, None)
 
 
+def test_extent_and_picks_across_slices():
+    square = np.array([[0, 0, 0], [0, 0, 4], [0, 4, 4], [0, 4, 0]])
+    layer = Shapes([square, square + [1, 0, 10]], shape_type='rectangle')
+    extent = layer.extent
+    np.testing.assert_array_equal(extent.data, [[0, 0, 0], [1, 4, 14]])
+    assert layer.get_value((0, 2, 2)) == (0, None)
+
+    layer._slice_dims(Dims(ndim=3, point=(1, 0, 0)))
+    assert layer.extent is extent
+    assert layer.get_value((1, 2, 12)) == (1, None)
+    boxes = layer._data_view._bounding_boxes
+    assert layer.get_value((1, 2, 2)) == (None, None)
+    assert layer._data_view._bounding_boxes is boxes
+
+    layer.edge_width = [1, 4]
+    assert layer.get_value((1, 2, 15)) == (1, None)
+    assert layer.extent is extent
+    layer.translate = (0, 2, 3)
+    np.testing.assert_array_equal(layer.extent.world, [[0, 2, 3], [1, 6, 17]])
+    assert layer.get_value((1, 4, 15), world=True) == (1, None)
+
+
+def test_extent_after_hidden_edits():
+    viewer = ViewerModel()
+    layer = viewer.add_shapes([[[0, 0], [4, 4]]], shape_type='rectangle')
+    np.testing.assert_array_equal(layer.extent.data, [[0, 0], [4, 4]])
+    layer.visible = False
+    layer.add_rectangles([[10, 10], [14, 14]])
+    np.testing.assert_array_equal(layer.extent.data, [[0, 0], [14, 14]])
+    layer.remove([0])
+    np.testing.assert_array_equal(layer.extent.data, [[10, 10], [14, 14]])
+    assert viewer.dims.range[0] == (10, 14, 1)
+    layer.data = [np.array([[20, 20], [24, 24]])]
+    layer.visible = True
+    np.testing.assert_array_equal(layer.extent.data, [[20, 20], [24, 24]])
+    assert layer.get_value((22, 22)) == (0, None)
+    layer.remove([0])
+    assert np.isnan(layer.extent.data).all()
+
+
+def test_paste_extends_layer_across_planes():
+    square = np.array([[0, 0, 0], [0, 0, 4], [0, 4, 4], [0, 4, 0]])
+    layer = Shapes([square], shape_type='rectangle')
+    layer.selected_data = {0}
+    layer._copy_data()
+    layer._slice_dims(Dims(ndim=3, point=(1, 0, 0)))
+    assert layer.extent.data[1, 0] == 0
+    layer._paste_data()
+    assert layer.extent.data[1, 0] == 1
+
+
+def test_value_with_tied_z_indices():
+    """Pick the last rectangle drawn among those with the highest z index."""
+    z_indices = (np.arange(14) % 3).tolist()
+    data = np.repeat([[[0, 0], [0, 2], [2, 2], [2, 0]]], 14, axis=0)
+    layer = Shapes(data, shape_type='rectangle', z_index=z_indices)
+    assert layer.get_value((1, 1)) == (11, None)
+
+
 def test_value_with_fractional_slice_key():
     """A non-integer translate puts the displayed slice between whole slices."""
     layer = Shapes(ndim=3, translate=(5.1, 0, 0))
@@ -2457,6 +2541,7 @@ def test_value_non_convex():
     assert layer.get_value((10, 3)) == (None, None)
 
 
+@pytest.mark.parametrize('z_index', [0, [2, 1, 0]])
 @pytest.mark.parametrize(
     (
         'position',
@@ -2478,9 +2563,9 @@ def test_value_non_convex():
     ],
 )
 def test_value_3d(
-    position, view_direction, dims_displayed, world, scale, expected
+    position, view_direction, dims_displayed, world, scale, expected, z_index
 ):
-    """Test get_value in 3D with and without scale"""
+    """3D picks follow ray depth regardless of shape stacking order."""
     data = np.array(
         [
             [
@@ -2493,7 +2578,7 @@ def test_value_3d(
             [[0, 5, 10, 10], [0, 5, 10, 30], [0, 5, 30, 30], [0, 5, 30, 10]],
         ]
     )
-    layer = Shapes(data, scale=scale)
+    layer = Shapes(data, scale=scale, z_index=z_index)
     layer._slice_dims(Dims(ndim=4, ndisplay=3, point=(0, 0, 0, 0)))
     value, _ = layer.get_value(
         position,

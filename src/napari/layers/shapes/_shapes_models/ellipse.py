@@ -1,3 +1,4 @@
+from functools import cached_property
 from typing import Literal
 
 import numpy as np
@@ -9,6 +10,7 @@ from napari.layers.shapes._shapes_utils import (
     triangulate_edge,
     triangulate_ellipse,
 )
+from napari.layers.shapes.shape_types import BoxArray
 
 
 class Ellipse(Shape):
@@ -86,6 +88,10 @@ class Ellipse(Shape):
     def _vertices_for_mask(self, plane) -> np.ndarray:
         return triangulate_ellipse(self.data[:, plane])[0]
 
+    @cached_property
+    def _box(self) -> BoxArray:
+        return rectangle_to_box(self.data_displayed)  # pyrefly: ignore [bad-argument-type]
+
     def _update_displayed_data(self) -> None:
         """Update the data that is to be displayed."""
         # Build boundary vertices with num_segments
@@ -94,9 +100,6 @@ class Ellipse(Shape):
         self._set_meshes(vertices[1:-1], face=False)
         self._face_vertices = vertices
         self._face_triangles = triangles
-        # The data displayed are in this case the four corners
-        self._box = rectangle_to_box(self.data_displayed)  # pyrefly: ignore [bad-argument-type]
-
         self.slice_key = self._slice_key_of(self.dims_not_displayed)
 
     def transform(self, transform) -> None:
@@ -128,4 +131,4 @@ class Ellipse(Shape):
                 np.max(self._data, axis=0),
             ]
         )
-        self._clean_cache()
+        self._clean_cache(keep_box=True)

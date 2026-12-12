@@ -1,4 +1,7 @@
+from unittest.mock import patch
+
 import numpy as np
+import pytest
 
 from napari._vispy.layers.shapes import VispyShapesLayer
 from napari._vispy.utils.qt_font import FontInfo
@@ -6,6 +9,87 @@ from napari.components import Dims
 from napari.layers import Shapes
 
 SQUARE = np.array([[0, 0], [0, 10], [10, 10], [10, 0]])
+
+
+def test_direct_width_and_stacking_update_visual():
+    layer = Shapes(
+        [SQUARE, SQUARE + 4],
+        shape_type='rectangle',
+        face_color=['blue', 'green'],
+        edge_color='red',
+        z_index=[0, 1],
+    )
+    visual = VispyShapesLayer(layer, font_info=FontInfo())
+    mesh = visual.node.shape_faces
+    layer.mode = 'select'
+    layer.selected_data = {0}
+    old_vertices = mesh.mesh_data.get_vertices().copy()
+    with patch.object(mesh, 'set_data', wraps=mesh.set_data) as redraw:
+        layer.edge_width = [2, 4]
+    redraw.assert_called_once()
+    vertices = mesh.mesh_data.get_vertices()
+    assert not np.array_equal(vertices, old_vertices)
+    np.testing.assert_array_equal(
+        vertices, layer._data_view._mesh.vertices[:, ::-1]
+    )
+    assert visual.node.shape_highlights.visible
+
+    layer.selected_data = set()
+    assert layer.get_value((7, 7)) == (1, None)
+    layer._set_highlight()
+    assert visual.node.shape_highlights.visible
+    old_thumbnail = layer.thumbnail.copy()
+    with patch.object(mesh, 'set_data', wraps=mesh.set_data) as redraw:
+        layer.z_index = [2, 1]
+    redraw.assert_called_once()
+    assert not visual.node.shape_highlights.visible
+    assert layer.get_value((7, 7)) == (0, None)
+    np.testing.assert_array_equal(
+        mesh.mesh_data.get_faces(), layer._data_view._mesh.displayed_triangles
+    )
+    np.testing.assert_array_equal(
+        mesh.mesh_data.get_face_colors(),
+        layer._data_view._mesh.displayed_triangles_colors,
+    )
+    assert not np.array_equal(layer.thumbnail, old_thumbnail)
+
+
+@pytest.mark.parametrize('attribute', ['face_color', 'edge_color'])
+@pytest.mark.parametrize('color', ['red', 'group', 'score'])
+def test_color_assignment_updates_visual_once(attribute, color):
+    """Assigning one color should leave the other mapping alone."""
+    layer = Shapes(
+        [SQUARE, SQUARE + 4],
+        shape_type='rectangle',
+        properties={
+            'initial': ['a', 'a'],
+            'group': ['a', 'b'],
+            'score': [0.25, 0.75],
+        },
+        face_color='initial',
+        face_color_cycle=['blue', 'green'],
+        edge_color='initial',
+        edge_color_cycle=['blue', 'green'],
+    )
+    visual = VispyShapesLayer(layer, font_info=FontInfo())
+    mesh = visual.node.shape_faces
+    other = 'edge_color' if attribute == 'face_color' else 'face_color'
+    other_colors = getattr(layer, other).copy()
+    old_colors = mesh.mesh_data.get_face_colors().copy()
+    events = []
+    layer.events.face_color.connect(events.append)
+    layer.events.edge_color.connect(events.append)
+    layer.events.thumbnail.connect(events.append)
+    with patch.object(mesh, 'set_data', wraps=mesh.set_data) as redraw:
+        setattr(layer, attribute, color)
+    assert [event.type for event in events] == [attribute, 'thumbnail']
+    redraw.assert_called_once()
+    np.testing.assert_array_equal(getattr(layer, other), other_colors)
+    assert not np.array_equal(mesh.mesh_data.get_face_colors(), old_colors)
+    np.testing.assert_array_equal(
+        mesh.mesh_data.get_face_colors(),
+        layer._data_view._mesh.displayed_triangles_colors,
+    )
 
 
 def test_empty_shape_faces_are_hidden_until_data_is_added():

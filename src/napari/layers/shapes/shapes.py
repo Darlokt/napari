@@ -350,6 +350,7 @@ class Shapes(Layer):
 
     _mode: Mode
     _modeclass = Mode
+    _extent_depends_on_slice = False
     _colors = get_color_names()
     _vertex_size = 10
     _rotation_handle_length = 20
@@ -871,9 +872,7 @@ class Shapes(Layer):
         if self.nshapes == 0:
             return np.full((2, self.ndim), np.nan)
 
-        bounding_boxes = np.array(
-            [d._bounding_box for d in self._data_view.shapes]
-        )
+        bounding_boxes = self._data_view._bounds.data
         mins = np.min(bounding_boxes[:, 0, :], axis=0)
         maxs = np.max(bounding_boxes[:, 1, :], axis=0)
         return np.vstack([mins, maxs])
@@ -896,6 +895,8 @@ class Shapes(Layer):
             with self._data_view.batched_updates():
                 for i in self.selected_data:
                     self._data_view.update_edge_width(i, edge_width)
+            if self.selected_data:
+                self._clear_shape_hover()
         self.events.edge_width()
 
     @property
@@ -1217,6 +1218,8 @@ class Shapes(Layer):
         with self._data_view.batched_updates():
             for i, width in enumerate(widths):
                 self._data_view.update_edge_width(i, width)
+        self._clear_shape_hover()
+        self.events.edge_width()
 
     @property
     def z_index(self):
@@ -1244,7 +1247,29 @@ class Shapes(Layer):
         else:
             z_indices = [z_index for _ in range(self.nshapes)]
 
-        self._data_view.update_z_indices(range(self.nshapes), z_indices)
+        self._update_z_indices(range(self.nshapes), z_indices)
+
+    def _update_z_indices(
+        self, indices: Iterable[int], z_indices: int | Iterable[int]
+    ) -> None:
+        self._data_view.update_z_indices(indices, z_indices)
+        if self._refresh_blocked:
+            return
+        self._clear_shape_hover()
+        # The mesh is already in draw order. A full refresh could request
+        # another slice instead of redrawing the one being edited.
+        self._refresh_sync(data_displayed=True, thumbnail=True)
+
+    def _clear_shape_hover(self) -> None:
+        """Drop a stale hit after a width or stacking change, preserving handles and drags."""
+        if (
+            self._moving_value[0] is None
+            and self._value is not None
+            and self._value[0] is not None
+            and self._value[1] is None
+        ):
+            self._value = (None, None)
+            self._set_highlight()
 
     @property
     def selected_data(self) -> Selection[int]:
@@ -1259,10 +1284,7 @@ class Shapes(Layer):
 
     def _on_selection_changed(self, added, removed):
         # Drop a stale hover value if the hovered shape is no longer in view.
-        if (
-            self._value[0] is not None
-            and self._value[0] not in self._view_indices
-        ):
+        if self._value[0] is not None and not self._is_in_view(self._value[0]):
             self._value = (None, None)
 
         # The interaction box (and its handles) is only drawn around the
@@ -1332,8 +1354,7 @@ class Shapes(Layer):
             else:
                 setattr(self, f'_{attribute}_color_mode', ColorMode.CYCLE)
             setattr(self, f'_{attribute}_color_property', color)
-            self.refresh_colors(update_color_mapping=True)
-
+            colors = self._map_color(attribute, update_color_mapping=True)
         else:
             if self.nshapes > 0:
                 transformed_color = transform_color_with_defaults(
@@ -1348,11 +1369,10 @@ class Shapes(Layer):
             else:
                 colors = np.empty((0, 4))
 
-            setattr(self._data_view, f'{attribute}_color', colors)
             setattr(self, f'_{attribute}_color_mode', ColorMode.DIRECT)
 
-            color_event = getattr(self.events, f'{attribute}_color')
-            color_event()
+        # The property setter emits the event once the mesh is up to date.
+        setattr(self._data_view, f'{attribute}_color', colors)
 
     def refresh_colors(self, update_color_mapping: bool = False):
         """Calculate and update face and edge colors if using a cycle or color map
@@ -1638,6 +1658,11 @@ class Shapes(Layer):
     def _view_indices(self):
         return np.where(self._data_view._displayed)[0]
 
+    def _is_in_view(self, index: int | np.integer) -> bool:
+        """Check a selected or hovered index against the installed slice."""
+        displayed = self._data_view._displayed
+        return 0 <= index < len(displayed) and bool(displayed[index])
+
     @property
     def _selected_data_in_view(self) -> list[int]:
         """Indices of selected shapes that are currently in view.
@@ -1646,8 +1671,7 @@ class Shapes(Layer):
         highlights (interaction box, vertices, and outlines) are only drawn for
         the shapes visible in the current slice.
         """
-        view_indices = set(self._view_indices.tolist())
-        return [i for i in self.selected_data if i in view_indices]
+        return [i for i in self.selected_data if self._is_in_view(i)]
 
     @property
     def _view_text(self) -> np.ndarray:
@@ -2530,6 +2554,10 @@ class Shapes(Layer):
     ) -> None:
         if data_displayed:
             self._clean_outline_cache()
+        if extent and not self.visible and not self._refresh_blocked:
+            # Showing a hidden layer only refreshes the view, not its extent.
+            self._clear_extent()
+            extent = False
         super().refresh(
             event,
             thumbnail=thumbnail,
@@ -2568,7 +2596,7 @@ class Shapes(Layer):
             # Only consider the hovered shape if it is in view and not already
             # selected (selected shapes are highlighted via selected_in_view).
             value = self._value[0]
-            if value is not None and value not in self._view_indices:
+            if value is not None and not self._is_in_view(value):
                 value = None
             if value in selected_in_view:
                 value = None
@@ -2809,7 +2837,7 @@ class Shapes(Layer):
             # calculate min vals for the vertices and pad with 0.5
             # the offset is needed to ensure that the top left corner of the shapes
             # corresponds to the top left corner of the thumbnail
-            de = self._extent_data
+            de = self.extent.data
             offset = (
                 np.array([de[0, d] for d in self._slice_input.displayed]) + 0.5
             )
@@ -2890,6 +2918,9 @@ class Shapes(Layer):
             self._data_view._face_color = np.delete(
                 self._data_view._face_color, indices, axis=0
             )
+            # The viewer reads the new extent in the data event, before
+            # _finish_drawing refreshes the layer.
+            self._clear_extent()
             self.events.data(
                 value=self.data,
                 action=ActionType.REMOVED,
@@ -3239,16 +3270,14 @@ class Shapes(Layer):
         if len(self.selected_data) == 0:
             return
         new_z_index = max(self._data_view._z_index) + 1
-        self._data_view.update_z_indices(self.selected_data, new_z_index)
-        self.refresh(extent=False, highlight=False)
+        self._update_z_indices(self.selected_data, new_z_index)
 
     def move_to_back(self) -> None:
         """Moves selected objects to be displayed behind all others."""
         if len(self.selected_data) == 0:
             return
         new_z_index = min(self._data_view._z_index) - 1
-        self._data_view.update_z_indices(self.selected_data, new_z_index)
-        self.refresh(extent=False, highlight=False)
+        self._update_z_indices(self.selected_data, new_z_index)
 
     def _copy_data(self) -> None:
         """Copy selected shapes to clipboard."""
@@ -3294,6 +3323,8 @@ class Shapes(Layer):
                     shape, face_color=face_color, edge_color=edge_color
                 )
 
+            # move_to_front refreshes stacking with extent=False.
+            self._clear_extent()
             self.selected_data = set(
                 range(cur_shapes, cur_shapes + len(self._clipboard['data']))
             )

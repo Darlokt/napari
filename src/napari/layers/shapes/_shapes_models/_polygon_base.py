@@ -1,3 +1,5 @@
+from functools import cached_property
+
 import numpy as np
 
 from napari.layers.shapes._accelerated_triangulate_dispatch import (
@@ -7,6 +9,7 @@ from napari.layers.shapes._shapes_models.shape import (
     Shape,
     remove_path_duplicates,
 )
+from napari.layers.shapes.shape_types import BoxArray
 
 
 class PolygonBase(Shape):
@@ -87,6 +90,12 @@ class PolygonBase(Shape):
         )
         self._update_displayed_data()
 
+    @cached_property
+    def _box(self) -> BoxArray:
+        return create_box_from_bounding(
+            self._bounding_box[:, self.dims_displayed]
+        )
+
     def _update_displayed_data(self) -> None:
         """Update the data that is to be displayed."""
         self._clean_cache()
@@ -124,7 +133,5 @@ class PolygonBase(Shape):
 
         # For path connect every all data
         self._set_meshes(data, face=self._filled, closed=self._closed)
-        bbox = self._bounding_box[:, self.dims_displayed]
-        self._box = create_box_from_bounding(bbox)
 
         self.slice_key = self._slice_key_of(self.dims_not_displayed)

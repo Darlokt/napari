@@ -11,6 +11,7 @@ __all__ = (
     'EdgeArray',
     'IndexArray',
     'IndexDtype',
+    'PackedTriangleArray',
     'ShapeColor',
     'ShapeColorArray',
     'ShapeColorDtype',
@@ -36,7 +37,10 @@ CoordinateArray3D = np.ndarray[
 ]
 CoordinateArray = CoordinateArray2D | CoordinateArray3D
 EdgeArray = np.ndarray[tuple[int, Literal[2]], np.dtype[np.int64]]
-IndexArray = np.ndarray[tuple[int], np.dtype[IndexDtype]]
+IndexArray = np.ndarray[tuple[int], np.dtype[np.int32 | np.int64]]
+PackedTriangleArray = np.ndarray[
+    tuple[int, Literal[3]], np.dtype[np.int32 | np.int64]
+]
 ShapeColor = np.ndarray[tuple[Literal[4]], np.dtype[ShapeColorDtype]]
 ShapeColorArray = np.ndarray[tuple[int, Literal[4]], np.dtype[ShapeColorDtype]]
 TriangleArray = np.ndarray[tuple[int, Literal[3]], np.dtype[TriangleDtype]]
