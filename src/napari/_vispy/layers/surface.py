@@ -34,6 +34,7 @@ class VispySurfaceLayer(VispyBaseLayer):
         self._texture_filter = None
         self._light_direction = np.array((1.0, 1.0, 1.0))
         self._meshdata = None
+        self._scalar_mesh_key: tuple | None = None
         super().__init__(layer, node, font_info=font_info, **kwargs)
 
         self.layer.events.colormap.connect(self._on_colormap_change)
@@ -92,12 +93,7 @@ class VispySurfaceLayer(VispyBaseLayer):
             )
         assert vertices is None or vertices.shape[-1] == 3
 
-        self.node.set_data(
-            vertices=vertices,
-            faces=faces,
-            vertex_values=vertex_values,
-            vertex_colors=vertex_colors,
-        )
+        self._set_mesh_data(vertices, faces, vertex_values, vertex_colors)
         # disable normals in 2D to avoid shape errors
         if self.layer._slice_input.ndisplay == 2:
             self._meshdata = MeshData()
@@ -113,6 +109,55 @@ class VispySurfaceLayer(VispyBaseLayer):
 
         # Call to update order of translation values with new dims:
         self._on_matrix_change()
+
+    def _set_mesh_data(
+        self, vertices, faces, vertex_values, vertex_colors
+    ) -> None:
+        """Keep VisPy's indexed positions and normals across scalar frames."""
+        layer = self.layer
+        key = None
+        if (
+            vertices is not None
+            and vertex_values is not None
+            and vertex_colors is None
+            and layer.texture is None
+            and layer.texcoords is None
+            and layer._view_texcoords is None
+        ):
+            # Reject replacements and layout or material changes before
+            # comparing the actual geometry, which can change in place.
+            key = (
+                id(layer.vertices),
+                id(layer.faces),
+                layer._slice_input.ndisplay,
+                layer._slice_input.order,
+                layer.shading,
+                id(layer.colormap),
+                layer.gamma,
+                tuple(layer.contrast_limits),
+            )
+            mesh = self.node.mesh_data
+            if (
+                key == self._scalar_mesh_key
+                and np.array_equal(vertices, mesh.get_vertices())
+                and np.array_equal(faces, mesh.get_faces())
+            ):
+                mesh.set_vertex_values(vertex_values)
+                self.node.mesh_data_changed()
+                return
+
+            # MeshData stores references. Give it independent geometry so
+            # editing the input in place cannot also change our comparison.
+            vertices = vertices.copy()
+            faces = faces.copy()
+
+        self.node.set_data(
+            vertices=vertices,
+            faces=faces,
+            vertex_values=vertex_values,
+            vertex_colors=vertex_colors,
+        )
+        self._scalar_mesh_key = key
 
     def _on_texture_change(self) -> None:
         """Update or apply the texture filter"""
