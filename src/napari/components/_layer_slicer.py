@@ -637,3 +637,11 @@ class _LayerSlicer:
         self.events.disconnect()
         self.events.ready.disconnect()
         self.events.failed.disconnect()
+        # Shutdown suppresses delivery of both cancelled and completed
+        # requests. Settle their IDs here on the calling thread, including
+        # any responses still queued or deferred for presentation.
+        for layer, request_id in tuple(self._latest.items()):
+            try:
+                layer._slicing_state._update_loaded_slice_id(request_id)
+            except Exception as error:  # noqa: BLE001 - finish other layers
+                self._report_error(error)

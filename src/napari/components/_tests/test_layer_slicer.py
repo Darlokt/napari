@@ -484,6 +484,16 @@ def test_submit_with_one_3d_points(layer_slicer):
         assert not future.done()
 
 
+def test_shutdown_settles_unpresented_group(layer_slicer):
+    layers = [FakeAsyncLayer(), FakeAsyncLayer()]
+    layer_slicer.submit(layers=layers, dims=Dims(), view_update=True)
+    layer_slicer.wait_until_idle(timeout=DEFAULT_TIMEOUT_SECS)
+    assert all(not layer.loaded for layer in layers)
+    layer_slicer.shutdown()
+    assert all(layer.loaded for layer in layers)
+    assert all(layer.slice_count == 0 for layer in layers)
+
+
 def test_submit_after_shutdown_raises():
     layer_slicer = _LayerSlicer()
     layer_slicer._force_sync = False
