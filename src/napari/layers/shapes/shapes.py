@@ -350,6 +350,7 @@ class Shapes(Layer):
 
     _mode: Mode
     _modeclass = Mode
+    _extent_depends_on_slice = False
     _colors = get_color_names()
     _vertex_size = 10
     _rotation_handle_length = 20
@@ -871,9 +872,7 @@ class Shapes(Layer):
         if self.nshapes == 0:
             return np.full((2, self.ndim), np.nan)
 
-        bounding_boxes = np.array(
-            [d._bounding_box for d in self._data_view.shapes]
-        )
+        bounding_boxes = self._data_view._bounds.data
         mins = np.min(bounding_boxes[:, 0, :], axis=0)
         maxs = np.max(bounding_boxes[:, 1, :], axis=0)
         return np.vstack([mins, maxs])
@@ -1259,10 +1258,7 @@ class Shapes(Layer):
 
     def _on_selection_changed(self, added, removed):
         # Drop a stale hover value if the hovered shape is no longer in view.
-        if (
-            self._value[0] is not None
-            and self._value[0] not in self._view_indices
-        ):
+        if self._value[0] is not None and not self._is_in_view(self._value[0]):
             self._value = (None, None)
 
         # The interaction box (and its handles) is only drawn around the
@@ -1638,6 +1634,11 @@ class Shapes(Layer):
     def _view_indices(self):
         return np.where(self._data_view._displayed)[0]
 
+    def _is_in_view(self, index: int | np.integer) -> bool:
+        """Check a selected or hovered index against the installed slice."""
+        displayed = self._data_view._displayed
+        return 0 <= index < len(displayed) and bool(displayed[index])
+
     @property
     def _selected_data_in_view(self) -> list[int]:
         """Indices of selected shapes that are currently in view.
@@ -1646,8 +1647,7 @@ class Shapes(Layer):
         highlights (interaction box, vertices, and outlines) are only drawn for
         the shapes visible in the current slice.
         """
-        view_indices = set(self._view_indices.tolist())
-        return [i for i in self.selected_data if i in view_indices]
+        return [i for i in self.selected_data if self._is_in_view(i)]
 
     @property
     def _view_text(self) -> np.ndarray:
@@ -2530,6 +2530,10 @@ class Shapes(Layer):
     ) -> None:
         if data_displayed:
             self._clean_outline_cache()
+        if extent and not self.visible and not self._refresh_blocked:
+            # Showing a hidden layer only refreshes the view, not its extent.
+            self._clear_extent()
+            extent = False
         super().refresh(
             event,
             thumbnail=thumbnail,
@@ -2568,7 +2572,7 @@ class Shapes(Layer):
             # Only consider the hovered shape if it is in view and not already
             # selected (selected shapes are highlighted via selected_in_view).
             value = self._value[0]
-            if value is not None and value not in self._view_indices:
+            if value is not None and not self._is_in_view(value):
                 value = None
             if value in selected_in_view:
                 value = None
@@ -2809,7 +2813,7 @@ class Shapes(Layer):
             # calculate min vals for the vertices and pad with 0.5
             # the offset is needed to ensure that the top left corner of the shapes
             # corresponds to the top left corner of the thumbnail
-            de = self._extent_data
+            de = self.extent.data
             offset = (
                 np.array([de[0, d] for d in self._slice_input.displayed]) + 0.5
             )
@@ -2890,6 +2894,9 @@ class Shapes(Layer):
             self._data_view._face_color = np.delete(
                 self._data_view._face_color, indices, axis=0
             )
+            # The viewer reads the new extent in the data event, before
+            # _finish_drawing refreshes the layer.
+            self._clear_extent()
             self.events.data(
                 value=self.data,
                 action=ActionType.REMOVED,
@@ -3294,6 +3301,8 @@ class Shapes(Layer):
                     shape, face_color=face_color, edge_color=edge_color
                 )
 
+            # move_to_front refreshes stacking with extent=False.
+            self._clear_extent()
             self.selected_data = set(
                 range(cur_shapes, cur_shapes + len(self._clipboard['data']))
             )

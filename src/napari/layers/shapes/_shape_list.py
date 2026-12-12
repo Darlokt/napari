@@ -89,6 +89,14 @@ class _SliceMetadata(NamedTuple):
     vertex_counts: IndexArray
 
 
+class _ShapeBounds(NamedTuple):
+    """Unpadded bounds in data axis order and edge widths in layer order."""
+
+    data: np.ndarray
+    widths: npt.NDArray[np.float64]
+    displayed_axes: tuple[int, ...] | None
+
+
 _SizeInformation = tuple[int, int, int, int, int]
 
 
@@ -636,6 +644,39 @@ class ShapeList:
                 count=len(self.shapes),
             ),
         )
+
+    @cached_property
+    def _bounds(self) -> _ShapeBounds:
+        """Share full-dimensional bounds between the layer extent and picks."""
+        axes = tuple(self.shapes[0].dims_displayed) if self.shapes else ()
+        # A standalone ShapeList can contain shapes with different projections.
+        same_axes = all(tuple(s.dims_displayed) == axes for s in self.shapes)
+        return _ShapeBounds(
+            np.array([s._bounding_box for s in self.shapes]),
+            np.fromiter(
+                (s.edge_width for s in self.shapes),
+                dtype=float,
+                count=len(self.shapes),
+            ),
+            axes if same_axes else None,
+        )
+
+    def _update_bounds(self, index: int) -> None:
+        """Update a single row unless the edit changes the table layout."""
+        if '_bounds' not in self.__dict__:
+            return
+        bounds = self._bounds
+        shape = self.shapes[index]
+        box = shape._bounding_box
+        if (
+            box.shape != bounds.data.shape[1:]
+            or box.dtype != bounds.data.dtype
+            or tuple(shape.dims_displayed) != bounds.displayed_axes
+        ):
+            del self._bounds
+            return
+        bounds.data[index] = box
+        bounds.widths[index] = shape.edge_width
 
     @property
     def shape_types(self) -> list[str]:
@@ -1318,6 +1359,7 @@ class ShapeList:
         shape = self.shapes[index]
         # Refresh the edited row before either the in-place or growth path.
         self._clear_view_cache()
+        self._update_bounds(index)
         if face and '_slice_metadata' in self.__dict__:
             metadata = self._slice_metadata
             if metadata.keys.shape[1:] != shape.slice_key.shape:
@@ -1846,10 +1888,11 @@ class ShapeList:
         ]
 
     @cached_property
-    def _visible_shapes(self) -> list[tuple[int, Shape]]:
-        slice_key = np.asarray(self.slice_key)
+    def _visible_shapes_indices(self) -> npt.NDArray[np.intp]:
+        """Layer indices eligible for picking, including spanning shapes."""
+        slice_key = self._slice_key
         if not len(slice_key) or not self.shapes:
-            return list(enumerate(self.shapes))
+            return np.arange(len(self.shapes), dtype=np.intp)
         # This key is a real-valued data coordinate while a shape's is whole
         # slices, so match `_update_displayed`'s half-slice tolerance where the
         # shape does not span, and keep exact containment where it does.
@@ -1863,25 +1906,21 @@ class ShapeList:
             ),
             axis=1,
         )
-        return [(i, s) for i, s in enumerate(self.shapes) if visible[i]]
+        return np.flatnonzero(visible)
 
     @cached_property
-    def _bounding_boxes(
-        self,
-    ) -> tuple[
-        np.ndarray[tuple[int, Literal[2, 3]]],
-        np.ndarray[tuple[int, Literal[2, 3]]],
-    ]:
-        data = np.array([s[1].bounding_box for s in self._visible_shapes])
-        if data.size == 0:
-            return np.empty((0, self.ndisplay)), np.empty((0, self.ndisplay))  # pyrefly: ignore [bad-return]
-        return data[:, 0], data[:, 1]
-
-    @cached_property
-    def _visible_shapes_indices(
-        self,
-    ) -> np.ndarray[tuple[int], np.dtype[IndexDtype]]:
-        return np.array([s[0] for s in self._visible_shapes])
+    def _bounding_boxes(self) -> tuple[np.ndarray, np.ndarray]:
+        """Project the pickable shapes and pad by half their edge widths."""
+        indices = self._visible_shapes_indices
+        if not len(indices):
+            return np.empty((0, self.ndisplay)), np.empty((0, self.ndisplay))
+        bounds = self._bounds
+        if bounds.displayed_axes is None:
+            boxes = np.array([self.shapes[i].bounding_box for i in indices])
+            return boxes[:, 0], boxes[:, 1]
+        boxes = bounds.data.take(indices, axis=0)[:, :, bounds.displayed_axes]
+        padding = bounds.widths[indices, None] * 0.5
+        return boxes[:, 0] - padding, boxes[:, 1] + padding
 
     def inside(self, coord):
         """Determines if any shape at given coord by looking inside triangle
@@ -1900,35 +1939,16 @@ class ShapeList:
         """
         if not self.shapes:
             return None
-        bounding_boxes = self._bounding_boxes
-        in_bbox = np.all(
-            (bounding_boxes[0] <= coord) * (bounding_boxes[1] >= coord),
-            axis=1,
-        )
-        inside_indices = np.flatnonzero(in_bbox)
-        if inside_indices.size == 0:
-            return None
-        try:
-            z_index = [
-                self._visible_shapes[i][1].z_index for i in inside_indices
-            ]
-            pos = np.argsort(z_index, kind='stable')
-            return self._visible_shapes[
-                next(
-                    inside_indices[p]
-                    for p in pos[::-1]
-                    if np.any(
-                        inside_triangles(
-                            self._visible_shapes[inside_indices[p]][
-                                1
-                            ]._all_triangles()
-                            - coord
-                        )
-                    )
-                )
-            ][0]
-        except StopIteration:
-            return None
+        lower, upper = self._bounding_boxes
+        in_bbox = np.all((lower <= coord) & (coord <= upper), axis=1)
+        candidates = self._visible_shapes_indices[in_bbox]
+        order = np.argsort(self._z_index[candidates], kind='stable')
+        for index in candidates[order[::-1]]:
+            if np.any(
+                inside_triangles(self.shapes[index]._all_triangles() - coord)
+            ):
+                return int(index)
+        return None
 
     def _inside_3d(self, ray_position: np.ndarray, ray_direction: np.ndarray):
         """Determines if any shape is intersected by a ray by looking inside triangle
@@ -2149,9 +2169,9 @@ class ShapeList:
     def _clear_cache(self) -> None:
         """Discard per-shape metadata when the list or display layout changes."""
         self.__dict__.pop('_slice_metadata', None)
+        self.__dict__.pop('_bounds', None)
         self._clear_view_cache()
 
     def _clear_view_cache(self) -> None:
         self.__dict__.pop('_bounding_boxes', None)
-        self.__dict__.pop('_visible_shapes', None)
         self.__dict__.pop('_visible_shapes_indices', None)

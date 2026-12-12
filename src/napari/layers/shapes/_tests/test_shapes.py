@@ -2403,6 +2403,57 @@ def test_value():
     assert value == (None, None)
 
 
+def test_extent_and_picks_across_slices():
+    square = np.array([[0, 0, 0], [0, 0, 4], [0, 4, 4], [0, 4, 0]])
+    layer = Shapes([square, square + [1, 0, 10]], shape_type='rectangle')
+    extent = layer.extent
+    np.testing.assert_array_equal(extent.data, [[0, 0, 0], [1, 4, 14]])
+    assert layer.get_value((0, 2, 2)) == (0, None)
+
+    layer._slice_dims(Dims(ndim=3, point=(1, 0, 0)))
+    assert layer.extent is extent
+    assert layer.get_value((1, 2, 12)) == (1, None)
+    boxes = layer._data_view._bounding_boxes
+    assert layer.get_value((1, 2, 2)) == (None, None)
+    assert layer._data_view._bounding_boxes is boxes
+
+    layer.edge_width = [1, 4]
+    assert layer.get_value((1, 2, 15)) == (1, None)
+    assert layer.extent is extent
+    layer.translate = (0, 2, 3)
+    np.testing.assert_array_equal(layer.extent.world, [[0, 2, 3], [1, 6, 17]])
+    assert layer.get_value((1, 4, 15), world=True) == (1, None)
+
+
+def test_extent_after_hidden_edits():
+    viewer = ViewerModel()
+    layer = viewer.add_shapes([[[0, 0], [4, 4]]], shape_type='rectangle')
+    np.testing.assert_array_equal(layer.extent.data, [[0, 0], [4, 4]])
+    layer.visible = False
+    layer.add_rectangles([[10, 10], [14, 14]])
+    np.testing.assert_array_equal(layer.extent.data, [[0, 0], [14, 14]])
+    layer.remove([0])
+    np.testing.assert_array_equal(layer.extent.data, [[10, 10], [14, 14]])
+    assert viewer.dims.range[0] == (10, 14, 1)
+    layer.data = [np.array([[20, 20], [24, 24]])]
+    layer.visible = True
+    np.testing.assert_array_equal(layer.extent.data, [[20, 20], [24, 24]])
+    assert layer.get_value((22, 22)) == (0, None)
+    layer.remove([0])
+    assert np.isnan(layer.extent.data).all()
+
+
+def test_paste_extends_layer_across_planes():
+    square = np.array([[0, 0, 0], [0, 0, 4], [0, 4, 4], [0, 4, 0]])
+    layer = Shapes([square], shape_type='rectangle')
+    layer.selected_data = {0}
+    layer._copy_data()
+    layer._slice_dims(Dims(ndim=3, point=(1, 0, 0)))
+    assert layer.extent.data[1, 0] == 0
+    layer._paste_data()
+    assert layer.extent.data[1, 0] == 1
+
+
 def test_value_with_tied_z_indices():
     """Pick the last rectangle drawn among those with the highest z index."""
     z_indices = (np.arange(14) % 3).tolist()

@@ -353,6 +353,34 @@ class ShapesSliceSuite:
         self.view.slice_key = (0,)
 
 
+class ShapesPickingSuite:
+    """Time the first and subsequent picks after changing planes."""
+
+    param_names = ['planes', 'pick']
+    params = [(2, 20), ('first', 'warm')]
+
+    def setup(self, planes, pick):
+        n = 2_000
+        data = np.tile([[0, 0, 0], [0, 0, 2], [0, 2, 2], [0, 2, 0]], (n, 1, 1))
+        data[:, :, 0] = (np.arange(n) % planes)[:, None]
+        data[:, :, 1] += (3 * np.arange(n))[:, None]
+        self.layer = Shapes(data, shape_type='rectangle')
+        self.layer.get_value((0, 1, 1))
+        self.layer._data_view.slice_key = (1,)
+        if pick == 'warm':
+            self.layer.get_value((1, 4, 1))
+
+    def time_get_value(self, *_):
+        self.layer.get_value((1, 4, 1))
+
+    # A second pick in the same setup would reuse the projected boxes.
+    time_get_value.number = 1
+    time_get_value.warmup_time = 0
+
+    def mem_layer(self, *_):
+        return self.layer
+
+
 class ShapesInteractionSuite:
     """Benchmarks for interacting with the Shapes layer with 2D data"""
 

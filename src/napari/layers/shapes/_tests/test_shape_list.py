@@ -110,6 +110,50 @@ def test_reset_bounding_box_scale():
     )
 
 
+def test_pick_bounds_after_edits():
+    """Keep unpadded data bounds and padded pick bounds in sync."""
+    square = np.array([[0, 0, 0], [0, 0, 4], [0, 4, 4], [0, 4, 0]])
+    shapes = ShapeList([Polygon(square), Polygon(square + [1, 0, 10])])
+    shapes.slice_key = (0,)
+    assert shapes.inside((2, 3)) == 0
+    bounds = shapes._bounds
+
+    shapes.edit(0, square[[0, 2, 3]])
+    assert shapes.inside((1, 3)) is None
+    shapes.update_edge_width(0, 4)
+    assert shapes.inside((2, -1.5)) == 0
+    npt.assert_array_equal(bounds.data[0], [[0, 0, 0], [0, 4, 4]])
+    npt.assert_array_equal(shapes._bounding_boxes, [[[-2, -2]], [[6, 6]]])
+
+    # Grow a shape on another plane before navigating to it.
+    pentagon = np.array(
+        [[1, 2, 20], [1, 2, 24], [1, 4, 25], [1, 6, 24], [1, 6, 20]]
+    )
+    shapes.edit(1, pentagon)
+    shapes.update_edge_width(1, 1.5)
+    shapes.slice_key = (1,)
+    assert shapes._bounds is bounds
+    assert shapes.inside((4, 22)) == 1
+    assert shapes.inside((2, 12)) is None
+    assert shapes.shapes_in_box(np.array([[0, 19], [7, 26]])) == [1]
+
+    shapes.update_dims_order((0, 2, 1))
+    assert shapes.inside((22, 4)) == 1
+    npt.assert_array_equal(
+        shapes._bounding_boxes, shapes.shapes[1].bounding_box[:, None]
+    )
+
+
+def test_pick_bounds_with_different_displayed_axes():
+    square = np.array([[0, 1, 10], [0, 1, 14], [0, 5, 14], [0, 5, 10]])
+    shapes = ShapeList(
+        [Rectangle(square), Rectangle(square, dims_order=(0, 2, 1))]
+    )
+    shapes.slice_key = (0,)
+    assert shapes.inside((3, 12)) == 0
+    assert shapes.inside((12, 3)) == 1
+
+
 def test_shape_list_outline():
     """Test ShapeList outline method."""
     np.random.seed(0)
@@ -243,15 +287,15 @@ def test_visible_shapes_spanning_slices_are_not_widened():
     )
 
     shape_list.slice_key = (-0.4,)
-    assert shape_list._visible_shapes == []
+    assert not shape_list._visible_shapes_indices.size
 
     shape_list.slice_key = (1,)
-    assert len(shape_list._visible_shapes) == 1
+    npt.assert_array_equal(shape_list._visible_shapes_indices, [0])
     assert not shape_list._displayed.any()
 
 
 def test_visible_shapes_4d():
-    """Test _visible_shapes with 4D data like those from OME-Zarr/OMERO."""
+    """Test picking with 4D data like those from OME-Zarr/OMERO."""
     shape1 = Polygon(
         np.array(
             [
@@ -290,19 +334,11 @@ def test_visible_shapes_4d():
 
     # at (0,0) - should show shape1 and shape3
     shape_list.slice_key = np.array([0, 0])
-    visible = shape_list._visible_shapes
-    assert len(visible) == 2
-    visible_shapes = [v[1] for v in visible]
-    assert shape1 in visible_shapes
-    assert shape3 in visible_shapes
+    npt.assert_array_equal(shape_list._visible_shapes_indices, [0, 2])
 
     # at (0,1) - should show shape2 and shape3
     shape_list.slice_key = np.array([0, 1])
-    visible = shape_list._visible_shapes
-    assert len(visible) == 2
-    visible_shapes = [v[1] for v in visible]
-    assert shape2 in visible_shapes
-    assert shape3 in visible_shapes
+    npt.assert_array_equal(shape_list._visible_shapes_indices, [1, 2])
     _assert_displayed_mesh(shape_list, [1])
 
     # Swap the hidden axes, then expose one of them in 3D.
