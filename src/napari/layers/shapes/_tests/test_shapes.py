@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 import pandas as pd
+import pint
 import pytest
 from pydantic import ValidationError
 
@@ -17,6 +18,7 @@ from napari.layers import Shapes
 from napari.layers.base._base_constants import ActionType
 from napari.layers.utils._text_constants import Anchor
 from napari.layers.utils.color_encoding import ConstantColorEncoding
+from napari.settings import get_settings
 from napari.utils._test_utils import (
     validate_all_params_in_docstring,
     validate_kwargs_sorted,
@@ -2409,6 +2411,74 @@ def test_value_with_tied_z_indices():
     data = np.repeat([[[0, 0], [0, 2], [2, 2], [2, 0]]], 14, axis=0)
     layer = Shapes(data, shape_type='rectangle', z_index=z_indices)
     assert layer.get_value((1, 1)) == (11, None)
+
+
+def test_shapes_view_uses_transformed_hidden_axes() -> None:
+    """Keep the fractional data coordinates in the order of the hidden axes."""
+    data = np.array([[2, 1, 1, 1], [2, 1, 1, 5], [2, 1, 3, 5], [2, 1, 3, 1]])
+    layer = Shapes(
+        data,
+        shape_type='rectangle',
+        scale=(2, 2, 1, 1),
+        translate=(1, 0.5, 0, 0),
+        units=('um',) * 4,
+    )
+    dims = Dims(
+        ndim=4,
+        order=(1, 0, 3, 2),
+        range=((0, 10000, 1),) * 4,
+        point=(5000, 3000, 0, 0),
+        units=(pint.get_application_registry().nm,) * 4,
+    )
+    layer._slice_dims(dims)
+    np.testing.assert_allclose(layer._data_view.slice_key, [1.25, 2])
+    np.testing.assert_array_equal(layer._view_indices, [0])
+
+    # Replacing the list must use the same key as navigating to this plane.
+    layer.data = [data + [0, 1, 0, 0], data]
+    np.testing.assert_allclose(layer._data_view.slice_key, [1.25, 2])
+    np.testing.assert_array_equal(layer._view_indices, [1])
+
+
+@pytest.mark.parametrize('async_', [False, True])
+def test_shapes_view_updates_synchronously(
+    monkeypatch: pytest.MonkeyPatch, async_: bool
+) -> None:
+    """Plane changes keep the clipboard, layout changes rebuild geometry."""
+    monkeypatch.setattr(get_settings().experimental, 'async_', async_)
+    viewer = ViewerModel()
+    rectangle = np.array([[0, 1, 1], [0, 1, 5], [0, 3, 5], [0, 3, 1]])
+    layer = viewer.add_shapes(
+        [rectangle, rectangle + [1, 4, 5]],
+        shape_type='rectangle',
+        features={'label': ['first', 'second']},
+        text='label',
+    )
+    layer.selected_data = {0, 1}
+    layer._copy_data()
+    layer._value = (0, None)
+    layer.set_view_slice()
+    assert layer._value == (0, None)
+
+    viewer.dims.set_current_step(0, 1)
+    assert layer._value == (None, None)
+    assert layer._clipboard
+    np.testing.assert_array_equal(layer._view_text, ['second'])
+    assert layer._selected_box is not None
+    np.testing.assert_allclose(layer._selected_box[8], [6, 8])
+
+    viewer.dims.order = (0, 2, 1)
+    assert not layer._clipboard
+    np.testing.assert_allclose(layer._view_text_coords[0], [[8, 6]])
+    assert layer._selected_box is not None
+    np.testing.assert_allclose(layer._selected_box[8], [8, 6])
+
+    layer._copy_data()
+    viewer.dims.ndisplay = 3
+    assert not layer._clipboard
+    assert layer.selected_data == {0, 1}
+    assert layer._data_view._mesh.vertices.shape[1] == 3
+    np.testing.assert_array_equal(layer._view_indices, [0, 1])
 
 
 def test_value_with_fractional_slice_key():
