@@ -502,6 +502,67 @@ def test_group_emits_after_both_reads(layer_slicer):
     assert groups == [{first: 1, second: 1}]
 
 
+def test_reload_matches_generation_and_viewer_coordinates(layer_slicer):
+    layer = FakeAsyncLayer()
+    dims = Dims(ndim=3)
+    groups = []
+    layer_slicer.events.ready.connect(lambda event: groups.append(event.group))
+
+    def submit(*, view_update=False):
+        [future] = layer_slicer.submit(
+            layers=[layer], dims=dims, view_update=view_update
+        )
+        _wait_for_result(future)
+        return groups[-1]
+
+    full = submit(view_update=True)
+    reload = submit()
+    assert full.view_update
+    assert not reload.view_update
+    assert full.same_view(reload)
+
+    # A reload can have a different layout before a full update is submitted.
+    dims.order = (0, 2, 1)
+    reordered = submit()
+    assert reordered.generation == full.generation
+    assert not full.same_view(reordered)
+    assert full.view.order == (0, 1, 2)
+    dims.order = (0, 1, 2)
+    repeated = submit(view_update=True)
+    assert repeated.view == full.view
+    assert repeated.generation > full.generation
+    assert not repeated.same_view(full)
+
+
+def test_cancelled_reload_inherits_waiting_group(layer_slicer):
+    first, second = FakeAsyncLayer(), FakeAsyncLayer()
+    dims = Dims(ndim=3)
+    ready = []
+    failed = []
+    layer_slicer.events.ready.connect(lambda event: ready.append(event.group))
+    layer_slicer.events.failed.connect(
+        lambda event: failed.append(event.group)
+    )
+
+    with first.lock:
+        [reading] = layer_slicer.submit(
+            layers=[first], dims=dims, view_update=True
+        )
+        _wait_until_running(reading)
+        layer_slicer.submit(
+            layers=[first, second], dims=dims, view_update=True
+        )
+        [replacement] = layer_slicer.submit(layers=[first], dims=dims)
+        assert replacement.cancel()
+
+    layer_slicer.wait_until_idle(timeout=DEFAULT_TIMEOUT_SECS)
+    started, merged = ready
+    assert started.generation < merged.generation
+    assert merged.view_update
+    assert failed == [merged]
+    assert first.loaded
+
+
 def test_reload_updates_its_waiting_view_group(layer_slicer):
     first, second, newly_visible = (FakeAsyncLayer() for _ in range(3))
     groups = _record_ready(layer_slicer)

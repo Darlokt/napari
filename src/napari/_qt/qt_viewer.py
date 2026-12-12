@@ -81,6 +81,7 @@ if TYPE_CHECKING:
     from napari._qt.layer_controls import QtLayerControlsContainer
     from napari._vispy.layers.base import VispyBaseLayer
     from napari.components import ViewerModel
+    from napari.components._layer_slicer import _SliceGroupInfo
     from napari.types import ScreenshotArray
     from napari.utils.events import Event
 
@@ -155,8 +156,10 @@ class QtViewer(QSplitter):
 
     _instances: ClassVar[WeakSet[QtViewer]] = WeakSet()
     # Slice responses, passed from the slicing thread to the main thread.
-    _slice_ready = Signal(object)
-    _slice_failed = Signal(object, object, arguments=['layer', 'request_id'])
+    _slice_ready = Signal(object, object, arguments=['responses', 'group'])
+    _slice_failed = Signal(
+        object, object, object, arguments=['layer', 'request_id', 'group']
+    )
 
     # emitted from any thread when a future is done, handled on the main thread
     _future_ready = Signal(Future)
@@ -231,7 +234,7 @@ class QtViewer(QSplitter):
         self.addWidget(main_widget)
 
         self._pending_slice_groups: deque[
-            dict[weakref.ReferenceType[Layer], Any]
+            tuple[dict[weakref.ReferenceType[Layer], Any], _SliceGroupInfo]
         ] = deque()
         self._applying_slice_groups = False
         self._presented_slice_ids: weakref.WeakKeyDictionary[Layer, int] = (
@@ -633,16 +636,15 @@ class QtViewer(QSplitter):
         Do not use ensure_main_thread on Qt objects because it creates
         temporary objects that result in deadlocks on CI.
         """
-        self._slice_ready.emit(event.value)
+        self._slice_ready.emit(event.value, event.group)
 
     def _on_slice_ready(
-        self, responses: dict[weakref.ReferenceType[Layer], Any]
+        self,
+        responses: dict[weakref.ReferenceType[Layer], Any],
+        group: _SliceGroupInfo,
     ) -> None:
         """Apply complete slice groups on the main thread."""
-        logging.getLogger('napari').debug(
-            'QtViewer._on_slice_ready: %s', responses
-        )
-        self._pending_slice_groups.append(responses)
+        self._pending_slice_groups.append((responses, group))
         if self._applying_slice_groups:
             return
 
@@ -653,7 +655,7 @@ class QtViewer(QSplitter):
             with self.canvas._hold_draw():
                 while self._pending_slice_groups:
                     self._apply_slice_group(
-                        self._pending_slice_groups.popleft()
+                        *self._pending_slice_groups.popleft()
                     )
         finally:
             self._applying_slice_groups = False
@@ -666,8 +668,16 @@ class QtViewer(QSplitter):
         )
 
     def _apply_slice_group(
-        self, responses: dict[weakref.ReferenceType[Layer], Any]
+        self,
+        responses: dict[weakref.ReferenceType[Layer], Any],
+        group: _SliceGroupInfo,
     ) -> None:
+        logging.getLogger('napari').debug(
+            'Applying %s for view %d: %s',
+            'full update' if group.view_update else 'reload',
+            group.generation,
+            responses,
+        )
         for weak_layer, response in responses.items():
             layer = weak_layer()
             if layer is None:
@@ -707,12 +717,20 @@ class QtViewer(QSplitter):
             layer._refresh_sync(thumbnail=True, highlight=True)
 
     def _emit_slice_failed(self, event: Event) -> None:
-        self._slice_failed.emit(event.layer, event.request_id)
+        self._slice_failed.emit(event.layer, event.request_id, event.group)
         event.handled = True
 
     def _on_slice_failed(
-        self, weak_layer: weakref.ReferenceType[Layer], request_id: int
+        self,
+        weak_layer: weakref.ReferenceType[Layer],
+        request_id: int,
+        group: _SliceGroupInfo,
     ) -> None:
+        logging.getLogger('napari').debug(
+            'Slice %d for view %d failed or was cancelled',
+            request_id,
+            group.generation,
+        )
         if (layer := weak_layer()) is not None:
             layer._slicing_state._update_loaded_slice_id(request_id)
 

@@ -359,6 +359,93 @@ def test_async_slice_started_step_applied_before_newer_step(
     assert applied_z == [1, 2]
 
 
+def _record_slice_groups(viewer, monkeypatch):
+    qt_viewer = type(viewer.window._qt_viewer)
+    apply = qt_viewer._apply_slice_group
+    groups = []
+
+    def record(self, responses, group):
+        groups.append((group, {ref() for ref in responses}))
+        apply(self, responses, group)
+
+    monkeypatch.setattr(qt_viewer, '_apply_slice_group', record)
+    return groups
+
+
+@pytest.mark.usefixtures('_enable_async')
+def test_tile_reload_keeps_viewer_identity_until_delivery(
+    make_napari_viewer, qtbot, monkeypatch
+):
+    viewer = make_napari_viewer()
+    data = np.arange(4 * 8 * 12).reshape(4, 8, 12)
+    image = Image([data, data[::2, ::2, ::2]], multiscale=True, rgb=False)
+    visual = setup_viewer_for_async_slicing(viewer, image)
+    overlay = Image(data[0])
+    setup_viewer_for_async_slicing(viewer, overlay)
+    groups = _record_slice_groups(viewer, monkeypatch)
+
+    viewer.dims.set_current_step(0, 2)
+    viewer._layer_slicer.wait_until_idle(timeout=5)
+    image._data_level = 0
+    image.corner_pixels = np.array([[0, 2, 3], [0, 5, 6]])
+    image.events.reload(Event('reload', layer=image))
+    viewer._layer_slicer.wait_until_idle(timeout=5)
+    assert not groups
+    qtbot.waitUntil(lambda: image.loaded and overlay.loaded)
+
+    (full, layers), (reload, tiles) = groups
+    assert layers == {image, overlay}
+    assert tiles == {image}
+    assert full.view_update
+    assert not reload.view_update
+    assert full.same_view(reload)
+    assert full.view.world_slice.point[0] == 2
+    assert full.view.ndim == 3
+    assert overlay.ndim == 2
+    np.testing.assert_array_equal(visual.node._data, data[2, 2:6, 3:7])
+
+
+@pytest.mark.usefixtures('_enable_async')
+@pytest.mark.parametrize('action', ['edit', 'hide', 'remove', 'shutdown'])
+def test_queued_group_rechecks_layers_at_delivery(
+    make_napari_viewer, monkeypatch, action
+):
+    viewer = make_napari_viewer()
+    image = Image(np.zeros((3, 4, 5)), contrast_limits=(0, 1))
+    setup_viewer_for_async_slicing(viewer, image)
+    groups = _record_slice_groups(viewer, monkeypatch)
+    applied = []
+    install = image._slicing_state._update_slice_response
+
+    def record(response):
+        applied.append(response)
+        install(response)
+
+    monkeypatch.setattr(image._slicing_state, '_update_slice_response', record)
+    viewer.dims.set_current_step(0, 2)
+    viewer._layer_slicer.wait_until_idle(timeout=5)
+    assert not groups
+    if action == 'edit':
+        image.data = np.ones_like(image.data)
+    elif action == 'hide':
+        image.visible = False
+    elif action == 'remove':
+        viewer.layers.remove(image)
+    else:
+        viewer._layer_slicer.shutdown()
+
+    viewer._layer_slicer.wait_until_idle(timeout=5)
+    QCoreApplication.processEvents()
+    assert groups[0][0].view_update
+    assert groups[0][0].view.world_slice.point[0] == 2
+    assert image.loaded
+    if action == 'edit':
+        assert len(applied) == 1
+        np.testing.assert_array_equal(image._slice.image.raw, image.data[2])
+    else:
+        assert not applied
+
+
 @pytest.mark.usefixtures('_enable_async')
 def test_async_slice_groups_hold_scene_draw_during_nested_events(
     make_napari_viewer, qtbot, monkeypatch
@@ -393,6 +480,7 @@ def test_async_slice_groups_hold_scene_draw_during_nested_events(
     canvas.native.grabFramebuffer()
     assert drawn[-1] == (0, 0)
 
+    groups = _record_slice_groups(viewer, monkeypatch)
     completed = []
     slow.events.set_data.connect(lambda: completed.append(displayed_planes()))
     during_callback = []
@@ -420,6 +508,10 @@ def test_async_slice_groups_hold_scene_draw_during_nested_events(
 
     assert during_callback == [(1, 0), (1, 0)]
     assert completed == [(1, 1), (2, 2)]
+    first, second = (info for info, _ in groups)
+    assert first.generation < second.generation
+    assert first.view.world_slice.point[0] == 1
+    assert second.view.world_slice.point[0] == 2
     assert all(first == second for first, second in drawn)
 
 
@@ -433,6 +525,11 @@ def test_async_slice_failure_updates_loaded_on_main_thread(
     sibling = Image(rng.random((3, 4, 5)))
     sibling_visual = setup_viewer_for_async_slicing(viewer, sibling)
 
+    groups = _record_slice_groups(viewer, monkeypatch)
+    failed = []
+    viewer.window._qt_viewer._slice_failed.connect(
+        lambda layer, request_id, group: failed.append((layer(), group))
+    )
     errors = []
     loaded_threads = []
     make_request = image._slicing_state._make_slice_request
@@ -464,6 +561,10 @@ def test_async_slice_failure_updates_loaded_on_main_thread(
 
     assert len(errors) == 1
     assert str(errors[0]) == 'failed to read slice'
+    [(group, successful)] = groups
+    assert successful == {sibling}
+    assert group.view_update
+    assert failed == [(image, group)]
     assert loaded_threads == [threading.main_thread()]
 
 

@@ -87,12 +87,34 @@ class _SliceTask:
     error: BaseException | None = None
 
 
+@dataclass(frozen=True)
+class _SliceGroupInfo:
+    """Viewer coordinates and generation captured before any layer callbacks.
+
+    A full view update starts a generation even when returning to the same
+    coordinates. A reload shares the generation, but its layout, units or
+    slice may have changed since that update.
+    """
+
+    view: _SliceInput
+    generation: int
+    view_update: bool
+
+    def same_view(self, other: _SliceGroupInfo) -> bool:
+        """Whether the groups belong to the same view of this viewer."""
+        return self.generation == other.generation and self.view == other.view
+
+
 @dataclass(eq=False)
 class _SliceGroup:
-    view: _SliceInput
+    info: _SliceGroupInfo
     tasks: dict[weakref.ReferenceType[Layer], _SliceTask]
-    view_update: bool
     unread: int = 0
+
+    @property
+    def view_update(self) -> bool:
+        """Full updates reserve the whole view while their reads run."""
+        return self.info.view_update
 
 
 class _LayerSlicer:
@@ -106,6 +128,8 @@ class _LayerSlicer:
 
     Events may be emitted from the main thread or a worker. Consumers that
     update GUI state must hand off to the main thread, as QtViewer does.
+    Both events carry the group's immutable viewer-level metadata in
+    ``group``. A reload merged into a waiting full view shares its metadata.
 
     Events
     ------
@@ -256,15 +280,7 @@ class _LayerSlicer:
             if view_update:
                 self._view_update_id += 1
             view_update_id = self._view_update_id
-            for layer in layers:
-                if (task := tasks.get(weakref.ref(layer))) is not None:
-                    self._latest[layer] = task.request.id
-                    self._unfinished.add(task.future)
-                    task.future.add_done_callback(
-                        partial(
-                            self._on_task_done, task.layer, task.request.id
-                        )
-                    )
+            replaced = []
             if view_update:
                 replaced = [
                     task
@@ -272,14 +288,32 @@ class _LayerSlicer:
                     for task in waiting.tasks.values()
                 ]
                 self._waiting = []
-                if tasks:
-                    assert view is not None
-                    self._waiting.append(_SliceGroup(view, tasks.copy(), True))
-            elif tasks:
+            if tasks:
                 assert view is not None
-                replaced = self._queue(_SliceGroup(view, tasks, False))
-            else:
-                replaced = []
+                group = _SliceGroup(
+                    _SliceGroupInfo(view, view_update_id, view_update), tasks
+                )
+                if view_update:
+                    group.tasks = tasks.copy()
+                    self._waiting.append(group)
+                else:
+                    replaced = self._queue(group)
+
+                # Register after merging so cancellations report the same
+                # view as successful siblings. Never retain the tasks here.
+                for layer in layers:
+                    if (task := tasks.get(weakref.ref(layer))) is None:
+                        continue
+                    self._latest[layer] = task.request.id
+                    self._unfinished.add(task.future)
+                    task.future.add_done_callback(
+                        partial(
+                            self._on_task_done,
+                            task.layer,
+                            task.request.id,
+                            group.info,
+                        )
+                    )
 
         try:
             # Publish built-in layers' pending state before the first observer
@@ -336,10 +370,13 @@ class _LayerSlicer:
         group.tasks = incoming.copy()
         for other in self._waiting:
             overlaps = not other.tasks.keys().isdisjoint(incoming)
-            if group.view == other.view and (overlaps or other.view_update):
+            if group.info.same_view(other.info) and (
+                overlaps or other.view_update
+            ):
                 if position is None:
                     position = len(waiting)
-                group.view_update |= other.view_update
+                if other.view_update:
+                    group.info = other.info
                 for layer, task in other.tasks.items():
                     if layer in incoming:
                         replaced.append(task)
@@ -474,7 +511,7 @@ class _LayerSlicer:
         ready_error = None
         try:
             if responses and not self._shutdown:
-                self.events.ready(value=responses)
+                self.events.ready(value=responses, group=group.info)
         except BaseException as error:  # noqa: BLE001 - delivered via the futures
             ready_error = error
             self._report_error(error)
@@ -486,7 +523,7 @@ class _LayerSlicer:
                     if (error := task.error or ready_error) is not None:
                         if not self._shutdown:
                             self._finish_without_response(
-                                task.layer, task.request.id
+                                task.layer, task.request.id, group.info
                             )
                         if task.error is not None:
                             self._report_error(task.error)
@@ -509,6 +546,7 @@ class _LayerSlicer:
         self,
         weak_layer: weakref.ReferenceType[Layer],
         request_id: int,
+        group: _SliceGroupInfo,
         future: Future[dict],
     ) -> None:
         """Handle completion of a slice future.
@@ -525,16 +563,23 @@ class _LayerSlicer:
                         and self._latest.get(layer) == request_id
                     )
                 if needs_completion:
-                    self._finish_without_response(weak_layer, request_id)
+                    self._finish_without_response(
+                        weak_layer, request_id, group
+                    )
         finally:
             with self._lock:
                 self._unfinished.discard(future)
                 self._lock.notify_all()
 
     def _finish_without_response(
-        self, weak_layer: weakref.ReferenceType[Layer], request_id: int
+        self,
+        weak_layer: weakref.ReferenceType[Layer],
+        request_id: int,
+        group: _SliceGroupInfo,
     ) -> None:
-        event = Event('failed', layer=weak_layer, request_id=request_id)
+        event = Event(
+            'failed', layer=weak_layer, request_id=request_id, group=group
+        )
         try:
             self.events.failed(event)
         except Exception as error:  # noqa: BLE001 - other futures still need to complete
