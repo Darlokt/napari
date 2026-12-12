@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
 import numpy.typing as npt
+from psygnal import Signal
 from psygnal.containers import Selection
 from vispy.color import get_color_names
 
@@ -479,6 +480,8 @@ class Shapes(Layer):
         Mode.PAN_ZOOM,
     }
 
+    _edit_changed = Signal(object)
+
     def __init__(
         self,
         data=None,
@@ -614,6 +617,7 @@ class Shapes(Layer):
         self._drag_box = None
         self._drag_box_stored = None
         self._is_creating = False
+        self._is_editing = False
         self._clipboard: dict[str, Shapes] = {}
         self._outlines_cache: dict[
             int | None, tuple[np.ndarray, np.ndarray, np.ndarray]
@@ -1792,6 +1796,9 @@ class Shapes(Layer):
             with self.block_thumbnail_update():
                 self._finish_drawing()
 
+        else:
+            self._end_edit()
+
         self._mode = mode
         self.events.mode(mode=mode)
 
@@ -2594,6 +2601,22 @@ class Shapes(Layer):
             # Showing a hidden layer only refreshes the view, not its extent.
             self._clear_extent()
             extent = False
+        if (
+            self._is_editing
+            and data_displayed
+            and self._grouped_slicing
+            and not self._refresh_blocked
+        ):
+            # A drag has already changed the live mesh. A reload would use
+            # the slider position, which may be ahead of the displayed plane.
+            self._refresh_sync(
+                data_displayed=True,
+                thumbnail=thumbnail,
+                highlight=highlight,
+                extent=extent,
+                force=force,
+            )
+            return
         super().refresh(
             event,
             thumbnail=thumbnail,
@@ -2787,9 +2810,28 @@ class Shapes(Layer):
         self._drag_box_stored = copy(self._drag_box)
         self.events.highlight()
 
-    def _finish_drawing(self, event=None) -> None:
-        """Reset properties used in shape drawing."""
-        index = copy(self._moving_value[0])
+    @property
+    def _grouped_slicing(self) -> bool:
+        # A viewer must handle edit boundaries before we can defer a plane.
+        # Standalone layers and ViewerModel have no presentation consumer.
+        return get_settings().experimental.async_ and bool(
+            len(self._edit_changed)
+        )
+
+    def _end_edit(self) -> None:
+        if self._is_creating:
+            self._finish_drawing()
+        elif self._is_editing:
+            self._reset_drag()
+            self._set_editing(False)
+
+    def _set_editing(self, editing: bool) -> None:
+        """Keep the displayed plane stable from press through completion."""
+        if self._is_editing != editing:
+            self._is_editing = editing
+            self._edit_changed.emit(self)
+
+    def _reset_drag(self) -> None:
         self._is_moving = False
         self._drag_start = None
         self._drag_box = None
@@ -2798,6 +2840,17 @@ class Shapes(Layer):
         self._value = (None, None)
         self._moving_value = (None, None)
         self._last_cursor_position = None
+
+    def _finish_drawing(self, event=None) -> None:
+        """Publish the completed edit before allowing a new plane to arrive."""
+        try:
+            self._commit_drawing()
+        finally:
+            self._set_editing(False)
+
+    def _commit_drawing(self) -> None:
+        index = copy(self._moving_value[0])
+        self._reset_drag()
         if self._is_creating is True and index is not None:
             if self._mode in {Mode.ADD_PATH, Mode.ADD_POLYLINE}:
                 vertices = self._data_view.shapes[index].data

@@ -16,6 +16,7 @@ from napari.layers.shapes._shapes_models import (
     Rectangle,
 )
 from napari.layers.shapes._shapes_utils import point_to_lines
+from napari.layers.utils._slice_input import apply_units_to_transform
 from napari.settings import get_settings
 
 if TYPE_CHECKING:
@@ -55,7 +56,31 @@ def highlight(layer: Shapes, event: MouseEvent) -> None:
         layer._set_highlight()
 
 
+def _edit_position(layer: Shapes, event: MouseEvent) -> np.ndarray:
+    """Use the displayed plane even when the slider has moved ahead."""
+    if not layer._grouped_slicing:
+        return layer.world_to_data(event.position)
+    view = layer._slice_input
+    inverse = apply_units_to_transform(
+        layer._data_to_world.inverse, view.world_units
+    )
+    position = inverse(np.asarray(event.position)[-layer.ndim :])
+    position[view.not_displayed] = layer._data_view.slice_key
+    return position
+
+
 def select(layer: Shapes, event: MouseEvent) -> Generator[None, None, None]:
+    """Keep the selection on one plane even if a drag is interrupted."""
+    layer._set_editing(True)
+    try:
+        yield from _select(layer, event)
+    finally:
+        if layer._is_editing:
+            layer._reset_drag()
+            layer._set_editing(False)
+
+
+def _select(layer: Shapes, event: MouseEvent) -> Generator[None, None, None]:
     """Select shapes or vertices either in select or direct select mode.
 
     Once selected shapes can be moved or resized, and vertices can be moved
@@ -71,7 +96,7 @@ def select(layer: Shapes, event: MouseEvent) -> Generator[None, None, None]:
     """
     shift = 'Shift' in event.modifiers
     # on press
-    value = layer.get_value(event.position, world=True)
+    value = layer.get_value(_edit_position(layer, event))
     layer._moving_value = copy(value)
     shape_under_cursor, vertex_under_cursor = value
     if vertex_under_cursor is None or layer.mode == Mode.SELECT:
@@ -96,12 +121,12 @@ def select(layer: Shapes, event: MouseEvent) -> Generator[None, None, None]:
 
     # Set _drag_start value here to prevent an offset when mouse_move happens
     # https://github.com/napari/napari/pull/4999
-    _set_drag_start(layer, layer.world_to_data(event.position))
+    _set_drag_start(layer, _edit_position(layer, event))
     yield
 
     # on move
-    while event.type == 'mouse_move':
-        coordinates = layer.world_to_data(event.position)
+    while layer._is_editing and event.type == 'mouse_move':
+        coordinates = _edit_position(layer, event)
         # ToDo: Need to pass moving_coordinates to allow fixed aspect ratio
         # keybinding to work, this should be dropped
         layer._moving_coordinates = coordinates
@@ -115,6 +140,9 @@ def select(layer: Shapes, event: MouseEvent) -> Generator[None, None, None]:
         if layer._is_moving:
             update_thumbnail = True
         yield
+
+    if not layer._is_editing:
+        return
 
     # only emit data once dragging has finished
     if layer._is_moving:
@@ -171,7 +199,7 @@ def add_line(layer: Shapes, event: MouseEvent) -> Generator[None, None, None]:
     for i in layer._slice_input.displayed:
         full_size[i] = size
 
-    coordinates = layer.world_to_data(event.position)
+    coordinates = _edit_position(layer, event)
     layer._moving_coordinates = coordinates
 
     # corner is first datapoint defining the line
@@ -203,7 +231,7 @@ def add_ellipse(
     size_v = np.zeros(layer.ndim, dtype=float)
     size_v[layer._slice_input.displayed[1]] = size
 
-    coordinates = layer.world_to_data(event.position)
+    coordinates = _edit_position(layer, event)
     corner = np.array(coordinates)
     data = np.array(
         [corner, corner + size_v, corner + size_h + size_v, corner + size_h]
@@ -231,7 +259,7 @@ def add_rectangle(
     size_v = np.zeros(layer.ndim, dtype=float)
     size_v[layer._slice_input.displayed[1]] = size
 
-    coordinates = layer.world_to_data(event.position)
+    coordinates = _edit_position(layer, event)
     corner = np.array(coordinates)
     data = np.array(
         [corner, corner + size_v, corner + size_h + size_v, corner + size_h]
@@ -259,27 +287,29 @@ def _add_line_rectangle_ellipse(
         String indicating the type of shape to be added.
     """
     # on press
+    layer._set_editing(True)
     layer._is_creating = True
-    # reset layer._aspect_ratio for a new shape
-    layer._aspect_ratio = 1
-    # Start drawing rectangle / ellipse / line
-    layer.add(data, shape_type=shape_type, gui=True)
-    layer.selected_data = {layer.nshapes - 1}
-    layer._value = (layer.nshapes - 1, 4)
-    layer._moving_value = copy(layer._value)
-    layer.refresh()
-    yield
-
-    # on move
-    while event.type == 'mouse_move':
-        # Drag any selected shapes
-        coordinates = layer.world_to_data(event.position)
-        layer._moving_coordinates = coordinates
-        _move_active_element_under_cursor(layer, coordinates)
+    try:
+        # reset layer._aspect_ratio for a new shape
+        layer._aspect_ratio = 1
+        # Start drawing rectangle / ellipse / line
+        layer.add(data, shape_type=shape_type, gui=True)
+        layer.selected_data = {layer.nshapes - 1}
+        layer._value = (layer.nshapes - 1, 4)
+        layer._moving_value = copy(layer._value)
+        layer.refresh()
         yield
 
-    # on release
-    layer._finish_drawing()
+        # on move
+        while layer._is_creating and event.type == 'mouse_move':
+            # Drag any selected shapes
+            coordinates = _edit_position(layer, event)
+            layer._moving_coordinates = coordinates
+            _move_active_element_under_cursor(layer, coordinates)
+            yield
+    finally:
+        if layer._is_creating:
+            layer._finish_drawing()
 
 
 def finish_drawing_shape(layer: Shapes, event: MouseEvent) -> None:
@@ -314,6 +344,7 @@ def initiate_polygon_draw(
     coordinates : Tuple[float, ...]
         A tuple with the coordinates of the initial vertex in image data space.
     """
+    layer._set_editing(True)
     layer._is_creating = True
     data = np.array([coordinates, coordinates])
     layer.add(data, shape_type='path', gui=True)
@@ -338,7 +369,7 @@ def add_path_polygon_lasso(
         A proxy read only wrapper around a vispy mouse event.
     """
     # on press
-    coordinates = layer.world_to_data(event.position)
+    coordinates = _edit_position(layer, event)
     if layer._is_creating is False:
         # Set last cursor position to initial position of the mouse when starting to draw the shape
         layer._last_cursor_position = np.array(event.pos)
@@ -387,7 +418,7 @@ def add_vertex_to_path(
     """
     vertices = layer._data_view.shapes[index].data
     vertices = np.concatenate((vertices, [coordinates]), axis=0)
-    value = layer.get_value(event.position, world=True)
+    value = layer.get_value(_edit_position(layer, event))
     # If there was no move event between two clicks value[1] is None
     # and needs to be taken care of.
     if value[1] is None:
@@ -415,7 +446,7 @@ def polygon_creating(layer: Shapes, event: MouseEvent) -> None:
         A proxy read only wrapper around a vispy mouse event.
     """
     if layer._is_creating:
-        coordinates = layer.world_to_data(event.position)
+        coordinates = _edit_position(layer, event)
         move_active_vertex_under_cursor(layer, coordinates)
 
         if layer._mode in [Mode.ADD_POLYGON_LASSO, Mode.ADD_PATH]:
@@ -445,7 +476,7 @@ def add_path_polygon(layer: Shapes, event: MouseEvent) -> None:
         A proxy read only wrapper around a vispy mouse event.
     """
     # on press
-    coordinates = layer.world_to_data(event.position)
+    coordinates = _edit_position(layer, event)
     if layer._is_creating is False:
         # Set last cursor position to initial position of the mouse when starting to draw the shape
         layer._last_cursor_position = np.array(event.pos)
@@ -528,7 +559,7 @@ def vertex_insert(layer: Shapes, event: MouseEvent) -> None:
         return
 
     # Determine the closet edge to the current cursor coordinate
-    coordinates = layer.world_to_data(event.position)
+    coordinates = _edit_position(layer, event)
     coord = [coordinates[i] for i in layer._slice_input.displayed]
     ind, loc = point_to_lines(coord, all_edges)
     index = all_edges_shape[ind][0]
@@ -583,7 +614,7 @@ def vertex_remove(layer: Shapes, event: MouseEvent) -> None:
     event : MouseEvent
         A proxy read only wrapper around a vispy mouse event.
     """
-    value = layer.get_value(event.position, world=True)
+    value = layer.get_value(_edit_position(layer, event))
     shape_under_cursor, vertex_under_cursor = value
     if vertex_under_cursor is None:
         # No vertex was clicked on so return
