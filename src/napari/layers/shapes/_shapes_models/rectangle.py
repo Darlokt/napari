@@ -1,9 +1,11 @@
+from functools import cached_property
 from typing import Literal
 
 import numpy as np
 
 from napari.layers.shapes._shapes_models.shape import Shape
 from napari.layers.shapes._shapes_utils import find_corners, rectangle_to_box
+from napari.layers.shapes.shape_types import BoxArray
 from napari.types import ArrayLike
 
 
@@ -76,6 +78,10 @@ class Rectangle(Shape):
         )
         self._update_displayed_data()
 
+    @cached_property
+    def _box(self) -> BoxArray:
+        return rectangle_to_box(self.data_displayed)  # pyrefly: ignore [bad-argument-type]
+
     def _update_displayed_data(self) -> None:
         """Update the data that is to be displayed."""
         # Add four boundary lines and then two triangles for each
@@ -84,6 +90,4 @@ class Rectangle(Shape):
         self._set_meshes(data_displayed, face=False)
         self._face_vertices = data_displayed
         self._face_triangles = np.array([[0, 1, 2], [0, 2, 3]])
-        # The data displayed are in this case the four corners
-        self._box = rectangle_to_box(data_displayed)  # pyrefly: ignore [bad-argument-type]
         self.slice_key = self._slice_key_of(self.dims_not_displayed)

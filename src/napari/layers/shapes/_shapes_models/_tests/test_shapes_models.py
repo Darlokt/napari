@@ -1,4 +1,5 @@
 import sys
+from copy import deepcopy
 
 import numpy as np
 import numpy.testing as npt
@@ -41,6 +42,40 @@ def triangulation_backend(request):
     settings.experimental.triangulation_backend = request.param
     yield request.param
     settings.experimental.triangulation_backend = prev
+
+
+@pytest.mark.parametrize('model', [Rectangle, Ellipse, Line, Polygon, Path])
+def test_interaction_box_cache(model):
+    """Only build the box when needed, using the current displayed vertices."""
+    data = np.array([[0, 1, 2], [0, 5, 2], [0, 5, 8], [0, 1, 8]])
+    if model is Line:
+        data = data[[0, 2]]
+    shape = model(data)
+    assert '_box' not in vars(shape)
+    box = shape._box
+    assert shape._box is box
+    npt.assert_array_equal(box[-1], [3, 5])
+
+    shape.data = data + [0, 1, 2]
+    assert '_box' not in vars(shape)
+    npt.assert_array_equal(shape._box[-1], [4, 7])
+    shape.dims_order = (0, 2, 1)
+    npt.assert_array_equal(shape._box[-1], [7, 4])
+
+
+def test_transform_before_first_interaction_box():
+    """Transform the original box even if the shape was never selected."""
+    data = np.array([[0, 0], [4, 0], [0, 2]])
+    shape = Polygon(data)
+    transform = np.array([[1, 0.5], [0, 1]])
+    shape.transform(transform)
+    expected = Polygon(data)._box @ transform.T
+    npt.assert_array_equal(shape._box, expected)
+
+    duplicate = deepcopy(shape)
+    duplicate.shift(np.array([2, 3]))
+    npt.assert_array_equal(duplicate._box, expected + [2, 3])
+    npt.assert_array_equal(shape._box, expected)
 
 
 def test_rectangle1():

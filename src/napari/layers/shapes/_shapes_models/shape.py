@@ -118,6 +118,7 @@ class Shape(ABC):
         Flag if array is filled or not.
     """
 
+    _box: BoxArray
     slice_key: np.ndarray[tuple[Literal[2], int], np.dtype[np.int64]]
 
     def __init__(
@@ -144,7 +145,6 @@ class Shape(ABC):
             (0, self.ndisplay), dtype=np.float32
         )
         self._edge_triangles: TriangleArray = np.empty((0, 3), dtype=np.uint32)  # pyrefly: ignore [bad-assignment]
-        self._box: BoxArray = np.empty((9, 2), dtype=np.float32)
 
         self._closed = False
         self._filled = True
@@ -688,7 +688,7 @@ class Shape(ABC):
                 np.max(self._data, axis=0),
             ]
         )
-        self._clean_cache()
+        self._clean_cache(keep_box=True)
 
     def shift(self, shift: npt.NDArray) -> None:
         """Performs a 2D shift on the shape
@@ -707,7 +707,7 @@ class Shape(ABC):
         self._bounding_box[:, self.dims_displayed] = (
             self._bounding_box[:, self.dims_displayed] + shift
         )
-        self._clean_cache()
+        self._clean_cache(keep_box=True)
 
     def scale(self, scale, center=None) -> None:
         """Performs a scaling on the shape
@@ -870,8 +870,10 @@ class Shape(ABC):
         """Return the vertices used to draw the mask in plane."""
         return self.data[:, plane]
 
-    def _clean_cache(self) -> None:
-        if 'dims_displayed' in self.__dict__:
-            del self.__dict__['dims_displayed']
-        if 'data_displayed' in self.__dict__:
-            del self.__dict__['data_displayed']
+    def _clean_cache(self, *, keep_box: bool = False) -> None:
+        # Transforms update the box directly to preserve its orientation.
+        # New vertices or displayed axes need a fresh box on first use.
+        if not keep_box:
+            self.__dict__.pop('_box', None)
+        self.__dict__.pop('dims_displayed', None)
+        self.__dict__.pop('data_displayed', None)

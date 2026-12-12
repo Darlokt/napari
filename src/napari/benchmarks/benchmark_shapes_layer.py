@@ -405,6 +405,33 @@ class ShapesPickingSuite:
         return self.layer
 
 
+class ShapesInteractionBoxSuite:
+    """Compare layer construction with the cost of first using edit handles."""
+
+    param_names = ['shape_type']
+    params = [('rectangle', 'polygon', 'line')]
+
+    def setup(self, shape_type):
+        vertices = np.array([[0, 0], [0, 2], [2, 2], [2, 0]])
+        if shape_type == 'line':
+            vertices = vertices[[0, 2]]
+        self.data = vertices + np.random.default_rng(0).uniform(
+            0, 100, (2_000, 1, 2)
+        )
+        self.layer = Shapes(self.data, shape_type=shape_type)
+
+    def time_create_layer(self, shape_type):
+        Shapes(self.data, shape_type=shape_type)
+
+    def time_first_interaction_boxes(self, _shape_type):
+        for i in range(100):
+            self.layer.interaction_box(i)
+
+    # A second call would use cached boxes.
+    time_first_interaction_boxes.number = 1
+    time_first_interaction_boxes.warmup_time = 0
+
+
 class ShapesInteractionSuite:
     """Benchmarks for interacting with the Shapes layer with 2D data"""
 
