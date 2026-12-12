@@ -4,6 +4,7 @@ import warnings
 from collections.abc import Callable, Collection, Iterable, Sized
 from contextlib import contextmanager
 from copy import copy, deepcopy
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
@@ -85,6 +86,30 @@ if TYPE_CHECKING:
     from itertools import cycle
 
     import pandas as pd
+
+    from napari.layers.utils._slice_input import _SliceInput, _ThickNDSlice
+
+
+@dataclass(frozen=True)
+class _ShapesView:
+    """Layout and data coordinates needed to display the live shapes."""
+
+    ndisplay: int
+    order: tuple[int, ...]
+    slice_key: tuple[float, ...]
+
+    @classmethod
+    def from_slice(
+        cls, slice_input: _SliceInput, data_slice: _ThickNDSlice
+    ) -> _ShapesView:
+        # Keep fractional positions. ShapeList applies the half-slice rule.
+        return cls(
+            ndisplay=slice_input.ndisplay,
+            order=slice_input.order,
+            slice_key=tuple(
+                data_slice.point[i] for i in slice_input.not_displayed
+            ),
+        )
 
 
 class Shapes(Layer):
@@ -523,7 +548,7 @@ class Shapes(Layer):
         # Flag set to false to block thumbnail refresh
         self._allow_thumbnail_update = True
 
-        self._display_order_stored = []
+        self._display_order_stored: tuple[int, ...] = ()
         self._ndisplay_stored = self._slice_input.ndisplay
 
         self._feature_table = _FeatureTable.from_layer(
@@ -542,10 +567,7 @@ class Shapes(Layer):
         else:
             self._current_edge_width = 1
 
-        self._data_view = ShapeList(ndisplay=self._slice_input.ndisplay)
-        self._data_view.slice_key = np.array(self._data_slice.point)[
-            self._slice_input.not_displayed
-        ]
+        self._data_view = self._new_shape_list()
 
         self._value = (None, None)
         self._value_stored = (None, None)
@@ -743,10 +765,7 @@ class Shapes(Layer):
             kwargs['action'] = ActionType.REMOVING
 
         self.events.data(**kwargs)
-        self._data_view = ShapeList(ndisplay=self._slice_input.ndisplay)
-        self._data_view.slice_key = np.array(self._data_slice.point)[
-            self._slice_input.not_displayed
-        ]
+        self._data_view = self._new_shape_list()
         self._add_shapes(
             data,
             shape_type=shape_type,
@@ -2367,8 +2386,8 @@ class Shapes(Layer):
 
             self._add_shapes_to_view(shape_inputs, self._data_view)
 
-        self._display_order_stored = copy(self._slice_input.order)
-        self._ndisplay_stored = copy(self._slice_input.ndisplay)
+        self._display_order_stored = self._slice_input.order
+        self._ndisplay_stored = self._slice_input.ndisplay
         self._update_dims()
 
     def _add_shapes_to_view(self, shape_inputs, data_view: ShapeList):
@@ -2439,44 +2458,45 @@ class Shapes(Layer):
         """Vertex radius normalized to screen space."""
         return self._vertex_size * self._normalized_scale_factor / 2
 
-    def _set_view_slice(self):
-        """Set the view given the slicing indices."""
-        view_changed = False
+    def _new_shape_list(self) -> ShapeList:
+        """Set the slice key before adding shapes to an empty list."""
+        view = _ShapesView.from_slice(self._slice_input, self._data_slice)
+        shapes = ShapeList(ndisplay=view.ndisplay)
+        shapes.slice_key = view.slice_key
+        return shapes
+
+    def _set_view_slice(self) -> None:
+        self._apply_view(
+            _ShapesView.from_slice(self._slice_input, self._data_slice)
+        )
+
+    def _apply_view(self, view: _ShapesView) -> None:
+        """Update geometry and interaction state for the current slice input."""
+        ndisplay_changed = view.ndisplay != self._ndisplay_stored
+        order_changed = view.order != self._display_order_stored
+        layout_changed = ndisplay_changed or order_changed
+        slice_key = np.asarray(view.slice_key, dtype=float)
+        if not layout_changed and np.array_equal(
+            slice_key, self._data_view.slice_key
+        ):
+            return
+
         with self._data_view.batched_updates():
-            ndisplay = self._slice_input.ndisplay
-            if ndisplay != self._ndisplay_stored:
-                self._data_view.ndisplay = min(self.ndim, ndisplay)
-                self._ndisplay_stored = ndisplay
+            if ndisplay_changed:
+                self._data_view.ndisplay = min(self.ndim, view.ndisplay)
+                self._ndisplay_stored = view.ndisplay
+            if order_changed:
+                self._data_view.update_dims_order(view.order)
+                self._display_order_stored = view.order
+            if layout_changed:
                 self._clipboard = {}
-                view_changed = True
-
-            if self._slice_input.order != self._display_order_stored:
-                self._data_view.update_dims_order(self._slice_input.order)
-                self._display_order_stored = copy(self._slice_input.order)
-                # Clear clipboard if dimensions swap
-                self._clipboard = {}
-                view_changed = True
-
-            slice_key = np.array(self._data_slice.point)[
-                self._slice_input.not_displayed
-            ]
-            if not np.array_equal(slice_key, self._data_view.slice_key):
-                view_changed = True
             self._data_view.slice_key = slice_key
 
-        # The selection is preserved across slice/ndisplay/order changes, but
-        # the set of shapes *in view* changes, so the highlight state must be
-        # refreshed. This is done after the batched update exits: inside the
-        # batch ``_data_view._displayed`` is not yet updated, so
-        # ``_view_indices`` would still report the previous view and the
-        # interaction box would lag one step behind. The redraw itself is
-        # triggered by the refresh that wraps slicing (``_refresh_sync``).
-        if view_changed:
-            self._value = (None, None)
-            self._outlines_cache.clear()
-            self._selected_box = self.interaction_box(
-                self._selected_data_in_view
-            )
+        # The visible subset of the selection is only current after the
+        # batch exits. Rebuilding the handles earlier leaves them a slice behind.
+        self._value = (None, None)
+        self._outlines_cache.clear()
+        self._selected_box = self.interaction_box(self._selected_data_in_view)
 
     def interaction_box(self, index: int | Iterable[int]) -> BoxArray | None:
         """Create the interaction box around a shape or list of shapes.
