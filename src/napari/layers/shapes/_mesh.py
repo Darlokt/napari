@@ -5,9 +5,9 @@ from napari.layers.shapes.shape_types import (
     CoordinateDtype,
     IndexArray,
     IndexDtype,
+    PackedTriangleArray,
     ShapeColorArray,
     ShapeColorDtype,
-    TriangleArray,
     TriangleDtype,
 )
 
@@ -54,9 +54,9 @@ class Mesh:
 
     _types = ('face', 'edge')
     vertices: CoordinateArray
-    triangles: TriangleArray
+    triangles: PackedTriangleArray
     triangles_colors: ShapeColorArray
-    displayed_triangles: TriangleArray
+    displayed_triangles: PackedTriangleArray
     displayed_triangles_colors: ShapeColorArray
     displayed_triangles_to_shape_index: IndexArray
     vertices_index: IndexArray

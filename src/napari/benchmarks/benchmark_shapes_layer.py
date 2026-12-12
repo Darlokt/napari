@@ -406,13 +406,20 @@ class ShapesPickingSuite:
 
 
 class ShapesPackingSuite:
-    """Measure peak memory while packing a large initial batch."""
+    """Measure memory when packing and growing a large batch."""
 
     def setup(self):
         self.data = convex_polygons_gen(n_shapes=500, n_points=128)
 
     def peakmem_create_layer(self):
         Shapes(self.data, shape_type='polygon')
+
+    def mem_layer_after_growth(self):
+        """Memory retained after growing a single polygon in the batch."""
+        layer = Shapes(self.data, shape_type='polygon')
+        larger = convex_polygons_gen(n_shapes=1, n_points=160)[0]
+        layer._data_view.edit(len(self.data) // 2, larger)
+        return layer
 
 
 class ShapesInteractionBoxSuite:

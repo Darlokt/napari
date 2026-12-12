@@ -64,8 +64,8 @@ def test_first_batch_reuses_packed_arrays(monkeypatch):
     packed = {}
     allocate = _shape_list._preallocate_arrays
 
-    def record_arrays(shapes, sizes):
-        arrays = allocate(shapes, sizes)
+    def record_arrays(shapes, sizes, start):
+        arrays = allocate(shapes, sizes, start)
         packed.update(arrays)
         return arrays
 
@@ -90,6 +90,94 @@ def test_first_batch_reuses_packed_arrays(monkeypatch):
     shapes.add([Rectangle([[10, 10], [12, 12]])])
     shapes.update_edge_width(1, 2)
     _assert_displayed_mesh(shapes, [1, 2, 0])
+
+
+@pytest.mark.parametrize('operation', ['append', 'edit'])
+def test_compact_indices_after_growth(shape_li, operation):
+    """The local triangulator's integer type needn't widen the entire mesh."""
+    data = np.array([[0, 0], [1, 0], [2, 1], [1, 2], [0, 1]])
+    if operation == 'append':
+        polygon = Polygon(data)
+        polygon._face_triangles = polygon._face_triangles.astype(np.uint32)
+        polygon._edge_triangles = polygon._edge_triangles.astype(np.int64)
+        shape_li.add(polygon)
+    else:
+        shape_li.edit(1, data, new_type=Polygon)
+
+    mesh = shape_li._mesh
+    assert mesh.triangles.dtype == np.int32
+    assert mesh.vertices_index.dtype == np.int32
+    assert mesh.triangles_index.dtype == np.int32
+    assert shape_li._vertices_index.dtype == np.int32
+    _assert_displayed_mesh(shape_li, list(range(len(shape_li.shapes))))
+
+
+@pytest.mark.parametrize('to_path', [True, False])
+def test_independent_mesh_growth(to_path):
+    """A path can need more triangles but fewer vertices than a polygon."""
+    angles = 2 * np.pi * np.arange(8) / 8
+    data = np.column_stack((np.cos(angles), np.sin(angles)))
+    original = Polygon(data[:5]) if to_path else Path(data)
+    shapes = ShapeList([original, Rectangle([[10, 10], [11, 11]])])
+    if to_path:
+        shapes.edit(0, data, new_type=Path)
+    else:
+        shapes.edit(0, data[:5], new_type=Polygon)
+    _assert_displayed_mesh(shapes, [0, 1])
+
+
+def test_batch_indices_at_int32_limit():
+    """Pack a small batch at a large offset without allocating a huge mesh."""
+    limit = int(np.iinfo(np.int32).max)
+    rect = Rectangle([[0, 0], [1, 1]])
+    rect._face_triangles = rect._face_triangles.astype(np.int32)
+    rect._edge_triangles = rect._edge_triangles.astype(np.uint32)
+    sizes = _shape_list._calculate_array_sizes([rect])
+    start = _shape_list._BatchStart(
+        vertices=limit - len(rect.data_displayed),
+        mesh_vertices=limit - 1,
+        triangles=limit,
+    )
+    arrays = _shape_list._preallocate_arrays([rect], sizes, start)
+    colors = np.ones((1, 4), dtype=np.float32)
+    _shape_list._fill_arrays(start, [rect], colors, colors, arrays)
+    assert arrays['vertices_index'].dtype == np.int32
+    assert arrays['vertices_index'][0] == limit
+    assert arrays['mesh_vertices_index'][0] == limit - 1 + rect.vertices_count
+    assert arrays['mesh_triangles_index'][0] == limit + rect.triangles_count
+    local = ShapeList([rect])._mesh.triangles.astype(np.int64)
+    npt.assert_array_equal(
+        arrays['mesh_triangles'], local + start.mesh_vertices, strict=True
+    )
+
+
+@pytest.mark.parametrize('operation', ['append', 'batch', 'edit'])
+def test_promote_mesh_indices(shape_li, monkeypatch, operation):
+    """Promote only the indices whose ranges grew past the limit."""
+    mesh = shape_li._mesh
+    limit = len(shape_li._vertices if operation == 'edit' else mesh.vertices)
+    monkeypatch.setattr(_shape_list, '_INT32_MAX', limit)
+    rect = Rectangle([[1, 1], [3, 3]])
+    if operation == 'edit':
+        shape_li.edit(
+            1, [[0, 0], [1, 0], [2, 1], [1, 2], [0, 1]], new_type=Polygon
+        )
+    elif operation == 'batch':
+        shape_li.add([rect])
+    else:
+        shape_li.add(rect, edge_color=shape_li.edge_color[0])
+    assert mesh.triangles.dtype == np.int64
+    assert mesh.vertices_index.dtype == np.int64
+    expected = np.int64 if operation == 'edit' else np.int32
+    assert shape_li._vertices_index.dtype == expected
+    assert shape_li._slice_metadata.vertex_counts.dtype == expected
+    assert (
+        shape_li._slice_metadata.triangle_counts.dtype
+        == mesh.triangles_index.dtype
+    )
+    _assert_displayed_mesh(shape_li, list(range(len(shape_li.shapes))))
+    shape_li.remove(0)
+    _assert_displayed_mesh(shape_li, list(range(len(shape_li.shapes))))
 
 
 def test_repacking_after_clear():
