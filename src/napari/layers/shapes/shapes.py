@@ -567,6 +567,7 @@ class Shapes(Layer):
 
         # Flag set to false to block thumbnail refresh
         self._allow_thumbnail_update = True
+        self._thumbnail_cache: tuple[tuple, np.ndarray] | None = None
 
         self._display_order_stored: tuple[int, ...] = ()
         self._ndisplay_stored = self._slice_input.ndisplay
@@ -2918,8 +2919,28 @@ class Shapes(Layer):
         finally:
             self._allow_thumbnail_update = previous
 
-    def _update_thumbnail(self, event=None):
+    def _thumbnail_inputs(self, offset, zoom_factor) -> tuple:
+        """Snapshot the top shapes rasterized by ShapeList.to_colors in 2D."""
+        view = self._data_view
+        indices = view._z_order[-self._max_shapes_thumbnail :]
+        shapes = (view.shapes[i] for i in indices)
+        return (
+            self._thumbnail_shape,
+            tuple(offset),
+            zoom_factor,
+            self._slice_input.order,
+            view.face_color[indices].tobytes(),
+            view.edge_color[indices].tobytes(),
+            tuple(
+                (type(s), s.data.shape, s.data.dtype, s.data.tobytes())
+                for s in shapes
+            ),
+        )
+
+    def _update_thumbnail(self, event=None, *, reuse=False):
         """Update thumbnail with current shapes and colors."""
+        previous = self._thumbnail_cache
+        self._thumbnail_cache = None
         # Set the thumbnail to black, opacity 1
         colormapped = np.zeros(self._thumbnail_shape)
         colormapped[..., 3] = 1
@@ -2945,6 +2966,15 @@ class Shapes(Layer):
                 self._thumbnail_shape[:2], shape[-2:]
             ).min()
 
+            key = None
+            if reuse and self._data_view._displayed.all():
+                key = self._thumbnail_inputs(offset, zoom_factor)
+                if previous is not None and key == previous[0]:
+                    self._thumbnail_cache = previous
+                    # Keep the normal conversion and notification, including
+                    # when a callback has modified the public thumbnail.
+                    self.thumbnail = previous[1]
+                    return
             colormapped = self._data_view.to_colors(
                 colors_shape=self._thumbnail_shape[:2],
                 zoom_factor=zoom_factor,
@@ -2952,6 +2982,8 @@ class Shapes(Layer):
                 max_shapes=self._max_shapes_thumbnail,
             )
 
+            if key is not None:
+                self._thumbnail_cache = (key, colormapped)
             self.thumbnail = colormapped
 
     def remove(self, indices: list[int]) -> None:

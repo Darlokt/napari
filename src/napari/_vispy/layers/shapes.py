@@ -5,7 +5,7 @@ import typing
 import numpy as np
 from superqt.utils import qdebounced
 
-from napari._vispy.layers.base import VispyBaseLayer
+from napari._vispy.layers.base import VispyBaseLayer, _MeshSnapshot
 from napari._vispy.utils.gl import BLENDING_MODES
 from napari._vispy.utils.text import _has_visible_text, update_text
 from napari._vispy.visuals.shapes import ShapesVisual
@@ -40,10 +40,11 @@ class VispyShapesLayer(VispyBaseLayer):
         self.node.highlight_vertices.symbol = 'square'
         self.node.highlight_vertices.scaling = False
 
+        self._static_mesh: _MeshSnapshot | None = None
         self.reset()
         self._on_data_change()
 
-    def _on_data_change(self) -> None:
+    def _on_data_change(self, event=None) -> None:
         faces = self.layer._data_view._mesh.displayed_triangles
         colors = self.layer._data_view._mesh.displayed_triangles_colors
         vertices = self.layer._data_view._mesh.vertices
@@ -51,6 +52,25 @@ class VispyShapesLayer(VispyBaseLayer):
         has_faces = (
             vertices is not None and len(vertices) > 0 and len(faces) > 0
         )
+
+        previous = self._static_mesh
+        self._static_mesh = None
+        if (
+            getattr(event, '_static_slice', False)
+            and has_faces
+            and self.layer.ndim == 2
+            and not self.layer._is_editing
+        ):
+            if previous is not None and previous.matches(
+                vertices, faces, colors
+            ):
+                self._on_matrix_change()
+                self._update_text(update_node=False)
+                self._static_mesh = previous
+                return
+            snapshot = _MeshSnapshot(vertices, faces, colors)
+        else:
+            snapshot = None
 
         # Note that the indices of the vertices need to be reversed to
         # go from numpy style to xyz
@@ -78,6 +98,7 @@ class VispyShapesLayer(VispyBaseLayer):
         self._on_matrix_change()
         self._update_text(update_node=False)
         self.node.update()
+        self._static_mesh = snapshot
 
     def _on_highlight_change(self) -> None:
         if len(self.layer.selected_data) > 1000:
@@ -94,6 +115,19 @@ class VispyShapesLayer(VispyBaseLayer):
         self.layer._highlight_color = (
             settings.appearance.highlight.highlight_color  # pyrefly: ignore [bad-assignment]
         )
+
+        # An empty highlight already has all three nodes hidden.
+        if (
+            self._static_mesh is not None
+            and not self.layer.selected_data
+            and self.layer._value == (None, None)
+            and self.layer._drag_box is None
+            and not self.layer._is_editing
+            and not self.node.shape_highlights.visible
+            and not self.node.highlight_vertices.visible
+            and not self.node.highlight_lines.visible
+        ):
+            return
 
         # Compute the vertices and faces of any shape outlines
         vertices, faces = self.layer._outline_shapes()

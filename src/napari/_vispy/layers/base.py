@@ -21,6 +21,23 @@ _L = TypeVar('_L', bound=Layer)
 Vector3: TypeAlias = np.ndarray[tuple[Literal[3]], np.dtype[np.floating]]
 
 
+class _MeshSnapshot:
+    """Independent inputs of a successful mesh upload during navigation.
+
+    The view and MeshData can both alias mutable layer arrays, so neither
+    can serve as the reference for an in-place edit.
+    """
+
+    def __init__(self, *arrays: np.ndarray) -> None:
+        self.arrays = tuple(a.copy() for a in arrays)
+
+    def matches(self, *arrays: np.ndarray) -> bool:
+        return all(
+            a.dtype == b.dtype and np.array_equal(a, b)
+            for a, b in zip(self.arrays, arrays, strict=True)
+        )
+
+
 class VispyBaseLayer(ABC, Generic[_L]):
     """Base object for individual layer views
 

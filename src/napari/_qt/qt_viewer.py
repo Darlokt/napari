@@ -53,6 +53,7 @@ from napari.components.layerlist import LayerList
 from napari.errors import MultipleReaderError, ReaderPluginError
 from napari.layers.base.base import Layer
 from napari.layers.shapes import Shapes
+from napari.layers.surface import Surface
 from napari.plugins import _npe2
 from napari.settings import get_settings
 from napari.settings._application import DaskSettings
@@ -674,6 +675,7 @@ class QtViewer(QSplitter):
         self._drain_slice_updates()
 
     def _on_shapes_edit(self, layer: Shapes) -> None:
+        layer._slicing_state._static_slice_id = None
         if layer._is_editing and layer._grouped_slicing:
             self._editing_shapes.add(layer)
         else:
@@ -834,6 +836,13 @@ class QtViewer(QSplitter):
             return
 
         self._presented_slice_ids[layer] = request_id
+        supports_reuse = isinstance(layer, (Shapes, Surface))
+        unchanged = (
+            supports_reuse
+            and state._static_slice_id == request_id
+            and layer.ndim == state._slice_input.ndisplay
+            and state._slice_input == response.slice_input
+        )
         try:
             state._update_slice_response(response)  # pyrefly: ignore [missing-attribute]
         finally:
@@ -841,9 +850,27 @@ class QtViewer(QSplitter):
         # Transform or loaded callbacks may have invalidated this slice.
         if not self._can_apply_slice(layer, request_id):
             return
-        layer.events.set_data()
-        if self._can_apply_slice(layer, request_id):
+        # A matching slice only permits checking the visual's own inputs.
+        # Plugins must still receive the usual set_data notification.
+        if unchanged and state._static_slice_id == request_id:
+            layer.events.set_data(_static_slice=True)
+        else:
+            layer.events.set_data()
+        if not self._can_apply_slice(layer, request_id):
+            return
+        if (
+            unchanged
+            and state._static_slice_id == request_id
+            and isinstance(layer, Shapes)
+            and layer.ndim == 2
+            and not layer._is_editing
+        ):
+            layer._update_thumbnail(reuse=True)
+            layer._set_highlight(force=True)
+        else:
             layer._refresh_sync(thumbnail=True, highlight=True)
+        if supports_reuse:
+            state._last_presented_id = request_id
 
     def _on_slice_failed(
         self,

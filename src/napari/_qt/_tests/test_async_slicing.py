@@ -3,6 +3,7 @@
 import sys
 import threading
 from functools import partial
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -1579,3 +1580,239 @@ def test_shapes_wait_allows_current_image_reload(shapes_scene):
     mouse_release_callbacks(
         layer, read_only_mouse_event(type='mouse_release', position=(0, 5, 5))
     )
+
+
+def _navigate(viewer, step):
+    viewer.dims.set_current_step(0, step)
+    viewer.wait_until_idle(timeout=5)
+
+
+@pytest.fixture
+def static_shapes(shapes_scene):
+    viewer, image, _ = shapes_scene
+    with viewer._layer_slicer.force_sync():
+        layer = viewer.add_shapes(
+            [np.array([[2, 2], [12, 12]])],
+            shape_type='rectangle',
+            face_color='red',
+        )
+    for step in (1, 2, 0):
+        _navigate(viewer, step)
+    image.data.read_started.clear()
+    visual = viewer.window._qt_viewer.layer_to_visual[layer]
+    return viewer, image, layer, visual
+
+
+def test_static_shapes_notifications(static_shapes, monkeypatch):
+    viewer, image, layer, visual = static_shapes
+    uploads = Mock(wraps=visual.node.shape_faces.set_data)
+    rasterize = Mock(wraps=layer._data_view.to_colors)
+    monkeypatch.setattr(visual.node.shape_faces, 'set_data', uploads)
+    monkeypatch.setattr(layer._data_view, 'to_colors', rasterize)
+    notifications = []
+
+    def record(event):
+        notifications.append((event.type, layer.loaded))
+
+    for name in ('loaded', 'set_data', 'thumbnail', 'highlight'):
+        getattr(layer.events, name).connect(record)
+    original = layer.thumbnail.copy()
+    layer.thumbnail[:] = 0
+    _navigate(viewer, 1)
+    assert image._slice.image.raw[0, 0] == 1
+    assert notifications == [
+        ('loaded', False),
+        ('loaded', True),
+        ('set_data', True),
+        ('thumbnail', True),
+        ('highlight', True),
+    ]
+    np.testing.assert_array_equal(layer.thumbnail, original)
+    uploads.assert_not_called()
+    rasterize.assert_not_called()
+
+    # In-place edits need no event to invalidate the relevant snapshot.
+    layer.face_color[0] = [0, 1, 0, 1]
+    _navigate(viewer, 2)
+    rasterize.assert_called_once()
+    assert not np.array_equal(layer.thumbnail, original)
+    uploads.assert_not_called()
+    layer.refresh()
+    uploads.assert_called_once()
+    assert rasterize.call_count == 2
+
+
+def test_static_shapes_callbacks(static_shapes, monkeypatch):
+    viewer, _, layer, visual = static_shapes
+    uploads = Mock(wraps=visual.node.shape_faces.set_data)
+    monkeypatch.setattr(visual.node.shape_faces, 'set_data', uploads)
+    mesh = layer._data_view._mesh
+
+    def move_on_load():
+        if layer.loaded:
+            mesh.vertices[:, 0] += 1
+
+    layer.events.loaded.connect(move_on_load)
+
+    def recolor_on_data():
+        layer.face_color[0] = [0, 0, 1, 1]
+
+    layer.events.set_data.connect(recolor_on_data)
+    _navigate(viewer, 1)
+    uploads.assert_called_once()
+    np.testing.assert_array_equal(
+        uploads.call_args.kwargs['vertices'], mesh.vertices[:, ::-1]
+    )
+    assert layer.thumbnail[..., 2].max() == 255
+    assert layer.thumbnail[..., 0].max() == 0
+
+
+def test_static_shapes_reload_in_waiting_view(static_shapes, monkeypatch):
+    viewer, image, layer, visual = static_shapes
+    uploads = Mock(wraps=visual.node.shape_faces.set_data)
+    monkeypatch.setattr(visual.node.shape_faces, 'set_data', uploads)
+    with image.data.lock:
+        # Keep the first group active so that the reload merges into the
+        # waiting full view even with two workers.
+        viewer.dims.set_current_step(0, 1)
+        assert image.data.read_started.wait(5)
+        viewer.dims.set_current_step(0, 2)
+        layer.events.reload(layer=layer)
+        assert not layer.loaded
+    viewer.wait_until_idle(timeout=5)
+    assert layer.loaded
+    assert image._slice.image.raw[0, 0] == 2
+    assert uploads.called
+
+
+def test_static_shapes_wait_during_selection(static_shapes):
+    viewer, image, layer, _ = static_shapes
+    layer.mode = 'select'
+    with image.data.lock:
+        viewer.dims.set_current_step(0, 1)
+        assert image.data.read_started.wait(5)
+        assert not layer.loaded
+        mouse_press_callbacks(
+            layer,
+            read_only_mouse_event(type='mouse_press', position=(1, 3, 3)),
+        )
+        with pytest.raises(RuntimeError, match='Finish the Shapes edit'):
+            viewer.wait_until_idle(timeout=0)
+        viewer.screenshot(flash=False)
+    _deliver_during_edit(viewer)
+    assert image._slice.image.raw[0, 0] == 0
+    mouse_release_callbacks(
+        layer, read_only_mouse_event(type='mouse_release', position=(1, 3, 3))
+    )
+    viewer.wait_until_idle(timeout=5)
+    assert layer.loaded
+    assert image._slice.image.raw[0, 0] == 1
+
+
+def test_static_shapes_recover_after_failure(static_shapes, monkeypatch):
+    viewer, _, layer, visual = static_shapes
+    state = layer._slicing_state
+    request = state._make_slice_request
+
+    def fail(dims):
+        def read():
+            raise RuntimeError('failed overlay')
+
+        read.id = request(dims).id
+        return read
+
+    errors = Mock()
+    monkeypatch.setattr(notification_manager, 'receive_error', errors)
+    monkeypatch.setattr(state, '_make_slice_request', fail)
+    _navigate(viewer, 1)
+    errors.assert_called_once()
+    assert layer.loaded
+    monkeypatch.setattr(state, '_make_slice_request', request)
+    uploads = Mock(wraps=visual.node.shape_faces.set_data)
+    monkeypatch.setattr(visual.node.shape_faces, 'set_data', uploads)
+    _navigate(viewer, 2)
+    uploads.assert_called_once()
+
+
+@pytest.mark.usefixtures('_enable_async')
+def test_static_surface_in_place(make_napari_viewer, monkeypatch):
+    viewer = make_napari_viewer(ndisplay=3)
+    vertices = np.array(
+        [[0, 0, 0], [1, 1, 0], [1, 0, 1], [0, 1, 1]], dtype=np.float32
+    )
+    faces = np.array([[0, 1, 2], [1, 2, 3]])
+    values = np.arange(4, dtype=np.float32)
+    with viewer._layer_slicer.force_sync():
+        viewer.add_image(
+            np.zeros((2, 4, 4, 4)), rgb=False, contrast_limits=(0, 1)
+        )
+        layer = viewer.add_surface(
+            (vertices, faces, values), contrast_limits=(0, 4)
+        )
+    for step in (1, 0, 1):
+        _navigate(viewer, step)
+    visual = viewer.window._qt_viewer.layer_to_visual[layer]
+    updates = Mock(wraps=visual.node.mesh_data_changed)
+    monkeypatch.setattr(visual.node, 'mesh_data_changed', updates)
+    _navigate(viewer, 0)
+    updates.assert_not_called()
+    for step, array in [(1, values), (0, faces), (1, vertices)]:
+        array[[0, 1]] = array[[1, 0]]
+        _navigate(viewer, step)
+        assert updates.called
+        updates.reset_mock()
+        mesh = visual.node.mesh_data
+        np.testing.assert_array_equal(mesh.get_vertices(), vertices[:, ::-1])
+        np.testing.assert_array_equal(mesh.get_faces(), faces[:, ::-1])
+        np.testing.assert_array_equal(mesh.get_vertex_values(), values)
+    layer.refresh()
+    viewer.wait_until_idle(timeout=5)
+    assert updates.called
+
+
+def test_static_shapes_visibility_style_and_layout(static_shapes, monkeypatch):
+    viewer, image, layer, visual = static_shapes
+    uploads = Mock(wraps=visual.node.shape_faces.set_data)
+    monkeypatch.setattr(visual.node.shape_faces, 'set_data', uploads)
+    with image.data.lock:
+        viewer.dims.set_current_step(0, 1)
+        assert image.data.read_started.wait(5)
+        layer.visible = False
+    viewer.wait_until_idle(timeout=5)
+    uploads.assert_not_called()
+    layer.visible = True
+    viewer.wait_until_idle(timeout=5)
+    assert uploads.called
+    layer.face_color = 'blue'
+    layer.translate = (2, 4)
+    layer.scale = (3, 5)
+    layer.selected_data = {0}
+    _navigate(viewer, 2)
+    assert visual.node.shape_highlights.visible
+    assert layer.thumbnail[..., 2].max() == 255
+    matrix = visual.node.transform.matrix.copy()
+    _navigate(viewer, 0)
+    np.testing.assert_array_equal(visual.node.transform.matrix, matrix)
+    assert visual.node.shape_highlights.visible
+    uploads.reset_mock()
+    viewer.dims.order = (0, 2, 1)
+    viewer.wait_until_idle(timeout=5)
+    assert uploads.called
+    assert layer._slice_input.order == (1, 0)
+
+
+def test_static_shapes_units_and_forced_update(static_shapes, monkeypatch):
+    viewer, _, layer, visual = static_shapes
+    uploads = Mock(wraps=visual.node.shape_faces.set_data)
+    monkeypatch.setattr(visual.node.shape_faces, 'set_data', uploads)
+    viewer._layer_slicer.submit(
+        layers=[layer], dims=viewer.dims, force=True, view_update=True
+    )
+    viewer.wait_until_idle(timeout=5)
+    uploads.assert_called_once()
+    layer.units = ('nm', 'nm')
+    _navigate(viewer, 1)
+    matrix = visual.node.transform.matrix.copy()
+    _navigate(viewer, 2)
+    np.testing.assert_array_equal(visual.node.transform.matrix, matrix)
+    assert layer._slice_input.world_units == viewer.dims.units

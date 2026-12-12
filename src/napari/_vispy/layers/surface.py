@@ -7,7 +7,7 @@ from vispy.color import Colormap as VispyColormap
 from vispy.geometry import MeshData
 from vispy.visuals.filters import TextureFilter
 
-from napari._vispy.layers.base import VispyBaseLayer
+from napari._vispy.layers.base import VispyBaseLayer, _MeshSnapshot
 from napari._vispy.utils.qt_font import FontInfo
 from napari._vispy.visuals.surface import SurfaceVisual
 from napari.utils.colormaps.colormap_utils import _napari_cmap_to_vispy
@@ -59,10 +59,40 @@ class VispySurfaceLayer(VispyBaseLayer):
             self._on_vertex_normals_change
         )
 
+        self._static_mesh: _MeshSnapshot | None = None
         self.reset()
         self._on_data_change()
 
-    def _on_data_change(self) -> None:
+    def _on_data_change(self, event=None) -> None:
+        previous = self._static_mesh
+        self._static_mesh = None
+        snapshot = None
+        layer = self.layer
+        values = layer._view_vertex_values
+        if (
+            getattr(event, '_static_slice', False)
+            and type(values) is np.ndarray
+            and layer.ndim == 3
+            and layer._view_vertex_colors is None
+            and layer.texture is None
+            and layer.texcoords is None
+            and layer._view_texcoords is None
+            and all(
+                type(a) is np.ndarray and a.size and a.dtype.kind in 'iuf'
+                for a in (layer._view_vertices, layer._view_faces, values)
+            )
+        ):
+            arrays = (layer._view_vertices, layer._view_faces, values)
+            if previous is not None and previous.matches(*arrays):
+                self._on_matrix_change()
+                self._static_mesh = previous
+                return
+            snapshot = _MeshSnapshot(*arrays)
+
+        self._update_surface()
+        self._static_mesh = snapshot
+
+    def _update_surface(self) -> None:
         vertices = None
         faces = None
         vertex_values = None

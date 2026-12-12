@@ -680,7 +680,7 @@ def test_loaded_observer_reveals_hidden_peer(layer_slicer):
 def test_failing_state_update_releases_dispatch(layer_slicer, method):
     first, failing = FakeAsyncLayer(), FakeAsyncLayer()
 
-    def reject_request(slice_id):
+    def reject_request(slice_id, **kwargs):
         raise ValueError('rejected pending state')
 
     setattr(failing, method, reject_request)

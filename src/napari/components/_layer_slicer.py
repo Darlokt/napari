@@ -327,7 +327,14 @@ class _LayerSlicer:
                         layer._slicing_state, '_mark_slice_pending', None
                     )
                     if mark_pending is not None:
-                        mark_pending(task.request.id)
+                        # A reload can join a waiting full view. Record the
+                        # reason from this submission, before loaded callbacks.
+                        mark_pending(
+                            task.request.id,
+                            navigation=view_update
+                            and not force
+                            and dims.ndim > layer.ndim,
+                        )
 
             if sync_layers:
                 self.invalidate(sync_layers)

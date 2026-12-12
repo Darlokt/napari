@@ -137,6 +137,8 @@ class _LayerSlicingState(ABC):
         self._loaded: bool = True
         self._last_notified_loaded = True
         self._last_slice_id: int = -1
+        self._last_presented_id: int | None = None
+        self._static_slice_id: int | None = None
         # Last request superseded by a data edit or direct display refresh.
         self._discard_through_slice_id: int = -1
 
@@ -315,8 +317,19 @@ class _LayerSlicingState(ABC):
             self._last_notified_loaded = loaded
             self.loaded_data.emit()
 
-    def _mark_slice_pending(self, slice_id: int) -> None:
+    def _mark_slice_pending(
+        self, slice_id: int, *, navigation: bool = False
+    ) -> None:
         """Publish the new pending state before any layer notifies observers."""
+        # A failed or cancelled read also ends in loaded=True. Only the
+        # latest request following a successful presentation can reuse it.
+        self._static_slice_id = (
+            slice_id
+            if navigation
+            and self.loaded
+            and self._last_presented_id == self._last_slice_id
+            else None
+        )
         self._last_slice_id = slice_id
         self._loaded = False
 

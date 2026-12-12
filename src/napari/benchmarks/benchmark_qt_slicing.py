@@ -7,9 +7,11 @@ import asyncio
 import numpy as np
 import zarr
 from qtpy.QtWidgets import QApplication
+from vispy.geometry import create_sphere
 
 import napari
 from napari.layers import Image
+from napari.settings import get_settings
 
 from .utils import Skip
 
@@ -129,6 +131,50 @@ class QtViewerAsyncImage2DSuite:
     def teardown(self, *args):
         if self.viewer is not None:
             self.viewer.window.close()
+
+
+class QtViewerStaticLayerSuite:
+    """Navigate an Image stack with a fully displayed annotation layer."""
+
+    params = ['shapes', 'surface']
+    param_names = ['overlay']
+
+    def setup(self, overlay):
+        self.app = QApplication.instance() or QApplication([])
+        settings = get_settings().experimental
+        self.previous_async = settings.async_
+        settings.async_ = True
+        ndisplay = 2 if overlay == 'shapes' else 3
+        self.viewer = napari.Viewer(ndisplay=ndisplay, show=False)
+        with self.viewer._layer_slicer.force_sync():
+            image = np.zeros((2,) + (16,) * ndisplay, dtype=np.float32)
+            self.viewer.add_image(image, contrast_limits=(0, 1))
+            if overlay == 'shapes':
+                origins = np.indices((100, 100)).reshape(2, -1).T
+                rectangles = origins[:, None, :] + np.array(
+                    [[0, 0], [0.5, 0.5]]
+                )
+                self.viewer.add_shapes(rectangles, shape_type='rectangle')
+            else:
+                mesh = create_sphere(rows=512, cols=512)
+                vertices = mesh.get_vertices()
+                self.viewer.add_surface(
+                    (vertices, mesh.get_faces(), vertices[:, 0]),
+                    shading='smooth',
+                    contrast_limits=(-1, 1),
+                )
+        for _ in range(3):
+            self.time_change_frame(overlay)
+
+    def time_change_frame(self, overlay):
+        """Measure through Qt delivery, excluding drawing."""
+        dims = self.viewer.dims
+        dims.set_current_step(0, 1 - dims.current_step[0])
+        self.viewer.wait_until_idle(timeout=10)
+
+    def teardown(self, overlay):
+        self.viewer.close()
+        get_settings().experimental.async_ = self.previous_async
 
 
 class QtViewerAsyncPointsSuite:
