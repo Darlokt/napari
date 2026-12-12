@@ -568,3 +568,38 @@ def test_surface_mixed_dim(make_napari_viewer):
     timeseries_values = np.vstack([values, values])
     timeseries_data = (verts, faces, timeseries_values)
     viewer.add_surface(timeseries_data)
+
+
+@pytest.mark.parametrize('async_slicing', [False, True])
+def test_surface_unequal_frame_counts(
+    make_napari_viewer, qtbot, async_slicing
+):
+    """A shorter surface clears without blocking another layer's frame."""
+    get_settings().experimental.async_ = async_slicing
+    viewer = make_napari_viewer(ndisplay=3)
+    vertices = np.array([[0, 0, 0], [0, 0, 1], [0, 1, 0]])
+    faces = np.array([[0, 1, 2]])
+    values = np.arange(9).reshape(3, 3)
+    with viewer._layer_slicer.force_sync():
+        long_layer = viewer.add_surface((vertices, faces, values))
+        short_layer = viewer.add_surface((vertices, faces, values[:2]))
+        viewer.dims.set_current_step(0, 0)
+
+    visuals = viewer.window._qt_viewer.canvas.layer_to_visual
+    assert not visuals[short_layer].node.mesh_data.is_empty()
+
+    viewer.dims.set_current_step(0, 2)
+    qtbot.waitUntil(lambda: long_layer.loaded and short_layer.loaded)
+
+    npt.assert_array_equal(long_layer._view_vertex_values, values[2])
+    npt.assert_array_equal(
+        visuals[long_layer].node.mesh_data.get_vertex_values(), values[2]
+    )
+    assert len(short_layer._view_faces) == 0
+    assert visuals[short_layer].node.mesh_data.is_empty()
+
+    viewer.dims.set_current_step(0, 1)
+    qtbot.waitUntil(lambda: long_layer.loaded and short_layer.loaded)
+    npt.assert_array_equal(
+        visuals[short_layer].node.mesh_data.get_vertex_values(), values[1]
+    )

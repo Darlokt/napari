@@ -104,6 +104,13 @@ class _SurfaceSliceRequest:
         # do the slicing based on the point and margins
         point, m_left, m_right = self.data_slice.as_array()
 
+        # Value axes lead the source array regardless of the viewer order.
+        # Check before truncating so negative fractions don't select frame 0.
+        for axis, size in enumerate(values_orig.shape[:-1]):
+            if not 0 <= point[axis] < size:
+                return self._empty_response()
+        frame_index = tuple(point[:extra_dims].astype(int))
+
         if self.projection_mode == 'none':
             low = point.copy()
             high = point.copy()
@@ -147,9 +154,6 @@ class _SurfaceSliceRequest:
         valid_faces = self.data[1][valid_faces_mask]
         faces = old_to_new[valid_faces]
 
-        # All value axes are hidden here. They lead the source array in
-        # data order, regardless of how the viewer orders the hidden axes.
-        frame_index = tuple(point[:extra_dims].astype(int))
         values = texcoords = None
         vertex_colors = self.vertex_colors
         if vertex_colors is not None:

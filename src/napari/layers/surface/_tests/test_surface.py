@@ -305,6 +305,44 @@ def test_surface_value_axes_use_source_order(ndisplay, rows, color_source):
         assert layer._view_vertex_values is None
 
 
+@pytest.mark.parametrize(
+    ('time', 'frame'),
+    [(-1, None), (-0.25, None), (0, 0), (0.75, 0), (1.75, 1), (2, None)],
+)
+def test_surface_frame_bounds(time, frame):
+    """Check bounds in data coordinates before truncating to a frame."""
+    vertices = np.array([[0, 0], [0, 1], [1, 0]])
+    faces = np.array([[0, 1, 2]])
+    values = np.arange(6).reshape(2, 3)
+    layer = Surface((vertices, faces, values))
+    layer.translate = (1, 0, 0)
+
+    dims = Dims(ndim=3, range=((0, 3, 1),) * 3, point=(time + 1, 0, 0))
+    layer._slice_dims(dims)
+
+    if frame is None:
+        assert layer._view_vertices.shape == (0, 2)
+        assert layer._view_faces.shape == (0, 3)
+        assert layer._view_vertex_values is None
+    else:
+        np.testing.assert_array_equal(layer._view_vertex_values, values[frame])
+
+
+@pytest.mark.parametrize('per_frame', [False, True])
+def test_surface_colors_outside_value_axes(per_frame):
+    """Static and per-frame colors both follow the bounds of the values."""
+    vertices = np.array([[0, 0], [0, 1], [1, 0]])
+    faces = np.array([[0, 1, 2]])
+    values = np.arange(18).reshape(3, 2, 3)
+    colors = np.ones((*values.shape, 4) if per_frame else (3, 4))
+    layer = Surface((vertices, faces, values), vertex_colors=colors)
+
+    # Only the second source axis is out of bounds.
+    layer._slice_dims(Dims(ndim=4, point=(1, 2, 0, 0), order=(1, 0, 2, 3)))
+    assert layer._view_faces.shape == (0, 3)
+    assert layer._view_vertex_colors is None
+
+
 def test_changing_surface():
     """Test changing surface layer data"""
     np.random.seed(0)
