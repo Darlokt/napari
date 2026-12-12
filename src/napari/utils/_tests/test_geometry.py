@@ -2,6 +2,8 @@ import numpy as np
 import pytest
 
 from napari.utils.geometry import (
+    _find_nearest_mesh_intersection,
+    _line_in_mesh_faces,
     bounding_box_to_face_vertices,
     clamp_point_to_bounding_box,
     distance_between_point_and_line_3d,
@@ -504,6 +506,60 @@ def test_line_in_triangles_3d():
     )
     in_triangle = line_in_triangles_3d(line_point, line_direction, triangles)
     np.testing.assert_array_equal(in_triangle, [True, False])
+
+
+@pytest.mark.parametrize('dtype', [np.float32, np.float64])
+@pytest.mark.parametrize('layout', ['C', 'F', 'strided'])
+def test_mesh_face_mask(dtype, layout):
+    rng = np.random.default_rng(42)
+    vertices = rng.normal(size=(64, 3)).astype(dtype)
+    if layout == 'strided':
+        vertices = vertices[::2]
+    else:
+        vertices = vertices.copy(order=layout)
+    faces = rng.integers(
+        -len(vertices), len(vertices), (8201, 3), dtype=np.int32
+    )
+    direction = np.array([1.0, 2.0, -3.0])
+    direction /= np.linalg.norm(direction)
+    triangle = vertices[faces[0]]
+    for point in (triangle[0], triangle[:2].mean(0), triangle.mean(0)):
+        expected = line_in_triangles_3d(point, direction, vertices[faces])
+        actual = _line_in_mesh_faces(point, direction, vertices, faces)
+        np.testing.assert_array_equal(actual, expected)
+
+
+def test_nearest_mesh_intersection_across_blocks():
+    vertices = np.array(
+        [[3, 0, 0], [3, 0, 4], [3, 4, 0], [7, 0, 0], [7, 0, 4], [7, 4, 0]]
+    )
+    # The two nearest hits straddle a block boundary. The first must win.
+    faces = np.tile([3, 4, 5], (8193, 1))
+    faces[-2:] = [0, 1, 2]
+    direction = np.array([1.0, 0.0, 0.0])
+    index, point = _find_nearest_mesh_intersection(
+        np.array([0, 1, 1]), direction, vertices, faces
+    )
+    assert index == 8191
+    np.testing.assert_array_equal(point, [3, 1, 1])
+    assert _find_nearest_mesh_intersection(
+        np.array([0, 5, 5]), direction, vertices, faces
+    ) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ('count', 'dtype'), [(100, np.int32), (4, np.int32), (3, np.uint64)]
+)
+def test_nearest_mesh_intersection_fallback(count, dtype):
+    vertices = np.full((count, 3), np.inf)
+    vertices[:3] = [[3, 0, 0], [3, 0, 4], [3, 4, 0]]
+    faces = np.array([[0, 1, 2], [2, 1, 0]], dtype=dtype)
+    with np.errstate(invalid='raise'):
+        index, point = _find_nearest_mesh_intersection(
+            np.array([0, 1, 1]), np.array([1.0, 0.0, 0.0]), vertices, faces
+        )
+    assert index == 0
+    np.testing.assert_array_equal(point, [3, 1, 1])
 
 
 @pytest.mark.parametrize(

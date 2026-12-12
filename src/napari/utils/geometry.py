@@ -681,22 +681,42 @@ def line_in_triangles_3d(
         (n,) boolean array that is True of the ray intersects the triangle
     """
     vertices = triangles.reshape((-1, triangles.shape[2]))
-    # project the vertices of the bound region on to the view plane
-    vertices_plane, _ = project_points_onto_plane(
-        points=vertices, plane_point=line_point, plane_normal=line_direction
+    projected = _project_for_triangle_test(
+        line_point, line_direction, vertices
     )
+    return inside_triangles(projected.reshape(-1, 3, 2))
 
-    # rotate the plane to make the triangles 2D
-    rotation_matrix = rotation_matrix_from_vectors_3d(
-        line_direction, np.array([0, 0, 1])
+
+def _project_for_triangle_test(
+    point: np.ndarray, direction: np.ndarray, vertices: np.ndarray
+) -> np.ndarray:
+    """Project onto the view plane with the line at the 2D origin."""
+    projected, _ = project_points_onto_plane(vertices, point, direction)
+    rotation = rotation_matrix_from_vectors_3d(direction, np.array([0, 0, 1]))
+    return (projected @ rotation.T)[:, :2] - rotation.dot(point)[:2]
+
+
+def _line_in_mesh_faces(
+    point: np.ndarray,
+    direction: np.ndarray,
+    vertices: np.ndarray,
+    faces: np.ndarray,
+) -> npt.NDArray[np.bool_]:
+    """Test indexed triangles in face order, projecting shared vertices once."""
+    # Match the coordinate layout of vertices[faces], including when the
+    # source is a transposed or strided array.
+    projected = _project_for_triangle_test(
+        point, direction, np.ascontiguousarray(vertices)
     )
-    rotated_vertices = vertices_plane @ rotation_matrix.T
-
-    rotated_vertices_2d = rotated_vertices[:, :2]
-    rotated_triangles_2d = rotated_vertices_2d.reshape(-1, 3, 2)
-    line_pos_2D = rotation_matrix.dot(line_point)[:2]
-
-    return inside_triangles(rotated_triangles_2d - line_pos_2D)
+    inside = np.empty(len(faces), dtype=bool)
+    # Bound the temporary corner and edge arrays used by inside_triangles.
+    block_size = 8192
+    for start in range(0, len(faces), block_size):
+        block = slice(start, start + block_size)
+        inside[block] = inside_triangles(
+            np.take(projected, faces[block], axis=0)
+        )
+    return inside
 
 
 def find_front_back_face(
@@ -853,29 +873,62 @@ def find_nearest_triangle_intersection(
         triangles=triangles,
     )
 
-    n_intersected_triangles = np.sum(inside)
-    if n_intersected_triangles == 0:
+    return _nearest_triangle_hit(
+        ray_position, ray_direction, triangles[inside], np.flatnonzero(inside)
+    )
+
+
+def _find_nearest_mesh_intersection(
+    ray_position: np.ndarray,
+    ray_direction: np.ndarray,
+    vertices: np.ndarray,
+    faces: np.ndarray,
+) -> tuple[int | None, np.ndarray | None]:
+    """Return the closest hit and its index in the supplied face array."""
+    # A slice can reference only a small fraction of a packed mesh. Expand
+    # just the visible faces when that projects fewer points. Preserve NumPy
+    # indexing semantics for subclasses and indices np.take cannot use.
+    if (
+        type(vertices) is not np.ndarray
+        or type(faces) is not np.ndarray
+        or len(vertices) >= faces.size
+        or vertices.dtype.kind not in 'iuf'
+        or faces.dtype.kind not in 'iu'
+        or not np.can_cast(faces.dtype, np.intp)
+        # Unused rows may contain non-finite coordinates. Projecting
+        # those could raise even if all displayed triangles are valid.
+        or (vertices.dtype.kind == 'f' and not np.isfinite(vertices).all())
+    ):
+        return find_nearest_triangle_intersection(
+            ray_position, ray_direction, vertices[faces]
+        )
+
+    inside = _line_in_mesh_faces(ray_position, ray_direction, vertices, faces)
+    indices = np.flatnonzero(inside)
+    return _nearest_triangle_hit(
+        ray_position, ray_direction, vertices[faces[indices]], indices
+    )
+
+
+def _nearest_triangle_hit(
+    ray_position: np.ndarray,
+    ray_direction: np.ndarray,
+    intersected_triangles: np.ndarray,
+    indices: np.ndarray,
+) -> tuple[int | None, np.ndarray | None]:
+    """Resolve equal distances in the original face order."""
+    if not len(indices):
         return None, None
 
-    # find the intersection points for the
-    intersected_triangles = triangles[inside]
     intersection_points = intersect_line_with_triangles(
         line_point=ray_position,
         line_direction=ray_direction,
         triangles=intersected_triangles,
     )
 
-    # find the intersection closest to the start point of the ray and return
-    start_to_intersection = intersection_points - ray_position
-    distances = np.linalg.norm(start_to_intersection, axis=1)
-    closest_triangle_index = np.argmin(distances)
-    intersected_triangle_indices = np.argwhere(inside)
-    closest_intersected_triangle_index = int(
-        intersected_triangle_indices[closest_triangle_index][0]
-    )
-    intersection = intersection_points[closest_triangle_index]
-
-    return closest_intersected_triangle_index, intersection
+    distances = np.linalg.norm(intersection_points - ray_position, axis=1)
+    closest = np.argmin(distances)
+    return int(indices[closest]), intersection_points[closest]
 
 
 def get_center_bbox(roi: np.ndarray) -> tuple[list[float], float, float]:

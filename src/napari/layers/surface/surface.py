@@ -29,7 +29,7 @@ from napari.types import LayerDataType
 from napari.utils._dtype import normalize_dtype
 from napari.utils.events import Event
 from napari.utils.events.event_utils import connect_no_arg
-from napari.utils.geometry import find_nearest_triangle_intersection
+from napari.utils.geometry import _find_nearest_mesh_intersection
 from napari.utils.misc import StringEnum
 
 if TYPE_CHECKING:
@@ -739,14 +739,11 @@ class Surface(IntensityVisualizationMixin, Layer):
             dims_displayed=dims_displayed,
         )
 
-        # get the mesh triangles
-        mesh_triangles = self._view_vertices[self._view_faces]
-
-        # get the triangles intersection
-        intersection_index, intersection = find_nearest_triangle_intersection(
-            ray_position=start_position,
-            ray_direction=ray_direction,
-            triangles=mesh_triangles,
+        intersection_index, intersection = _find_nearest_mesh_intersection(
+            start_position,
+            ray_direction,
+            self._view_vertices,
+            self._view_faces,
         )
 
         if (
@@ -755,10 +752,6 @@ class Surface(IntensityVisualizationMixin, Layer):
             or self._view_vertex_values is None
         ):
             return None, None
-
-        # add the full nD coords to intersection
-        intersection_point = start_point.copy()
-        intersection_point[dims_displayed] = intersection
 
         # calculate the value from the intersection
         triangle_vertex_indices = self._view_faces[intersection_index]

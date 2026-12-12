@@ -471,6 +471,22 @@ def test_get_value_3d_nd(
     np.testing.assert_allclose(value, expected_value)
 
 
+@pytest.mark.parametrize('order', [(0, 1, 2), (2, 0, 1)])
+def test_get_value_3d_shared_vertices(order):
+    vertices = np.array([[3, 0, 0], [3, 0, 4], [3, 4, 0], [4, 4, 4]])
+    faces = np.array([[1, 3, 2], [0, 1, 2]])
+    layer = Surface((vertices, faces, np.array([0, 4, 8, 12])))
+    layer._slice_dims(Dims(ndim=3, ndisplay=3, order=order))
+    value, index = layer.get_value(
+        position=[0, 1, 0.5],
+        view_direction=[1, 0, 0],
+        dims_displayed=list(order),
+        world=False,
+    )
+    assert index == 1
+    np.testing.assert_allclose(value, 2.5)
+
+
 def test_surface_normals():
     """Ensure that normals can be set both with dict and SurfaceNormals.
 

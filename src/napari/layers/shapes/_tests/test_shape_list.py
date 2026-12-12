@@ -519,6 +519,28 @@ def test_inside_3d_with_reversed_z_order():
         npt.assert_allclose(point, [0, y, 0.75], atol=1e-6)
 
 
+def test_inside_3d_after_shrink_and_deletion():
+    square = np.array([[0, 0, 0], [0, 2, 0], [0, 2, 2], [0, 0, 2]])
+    angles = np.arange(8) * np.pi / 4
+    octagon = np.column_stack((np.zeros(8), np.sin(angles), np.cos(angles)))
+    shapes = ShapeList(
+        [
+            Polygon(square + [0, 4, 0], ndisplay=3, z_index=0),
+            Polygon(octagon, ndisplay=3, z_index=2),
+            Polygon(square, ndisplay=3, z_index=1),
+        ],
+        ndisplay=3,
+    )
+    # Leave spare vertices before the first of two coincident polygons.
+    shapes.edit(1, square)
+    ray = np.array([-3.0, 1.0, 0.75]), np.array([1.0, 0.0, 0.0])
+    assert shapes._inside_3d(*ray)[0] == 2
+    shapes.remove(0)
+    assert shapes._inside_3d(*ray)[0] == 1
+    shapes.remove(1)
+    assert shapes._inside_3d(*ray)[0] == 0
+
+
 LAYER_COUNT = 16
 
 

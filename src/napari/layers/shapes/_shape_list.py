@@ -26,9 +26,8 @@ from napari.layers.shapes.shape_types import (
     ZOrderDtype,
 )
 from napari.utils.geometry import (
+    _find_nearest_mesh_intersection,
     inside_triangles,
-    intersect_line_with_triangles,
-    line_in_triangles_3d,
 )
 
 
@@ -1912,64 +1911,16 @@ class ShapeList:
             The point where the ray intersects the mesh face. If there was
             no intersection, returns None.
         """
-        triangles = self._mesh.vertices[self._mesh.displayed_triangles]
-        inside = line_in_triangles_3d(
-            line_point=ray_position,
-            line_direction=ray_direction,
-            triangles=triangles,
+        mesh = self._mesh
+        face, intersection = _find_nearest_mesh_intersection(
+            ray_position,
+            ray_direction,
+            mesh.vertices,
+            mesh.displayed_triangles,
         )
-        # intersected_shapes = self._mesh.displayed_triangles_index[inside, 0]
-        if not np.any(inside):
+        if face is None:
             return None, None
-
-        intersection_points = self._triangle_intersection(
-            triangle_indices=inside,
-            ray_position=ray_position,
-            ray_direction=ray_direction,
-        )
-        start_to_intersection = intersection_points - ray_position
-        distances = np.linalg.norm(start_to_intersection, axis=1)
-        closest_shape_index = np.argmin(distances)
-        shape = self._mesh.displayed_triangles_to_shape_index[inside][
-            closest_shape_index
-        ]
-        intersection = intersection_points[closest_shape_index]
-        return shape, intersection
-
-    def _triangle_intersection(
-        self,
-        triangle_indices: np.ndarray,
-        ray_position: np.ndarray,
-        ray_direction: np.ndarray,
-    ) -> np.ndarray[tuple[int, Literal[3]], np.dtype[np.floating]]:
-        """Find the intersection of a ray with specified triangles.
-
-        Parameters
-        ----------
-        triangle_indices : np.ndarray
-            (n,) array of shape indices to find the intersection with the ray. The indices should
-            correspond with self._mesh.displayed_triangles.
-        ray_position : np.ndarray
-            (3,) array with the coordinate of the starting point of the ray in layer coordinates.
-            Only provide the 3 displayed dimensions.
-        ray_direction : np.ndarray
-            (3,) array of the normal direction of the ray in layer coordinates.
-            Only provide the 3 displayed dimensions.
-
-        Returns
-        -------
-        intersection_points : np.ndarray
-            (n x 3) array of the intersection of the ray with each of the specified shapes in layer coordinates.
-            Only the 3 displayed dimensions are provided.
-        """
-        triangles = self._mesh.vertices[self._mesh.displayed_triangles]
-        intersected_triangles = triangles[triangle_indices]
-        intersection_points = intersect_line_with_triangles(
-            line_point=ray_position,
-            line_direction=ray_direction,
-            triangles=intersected_triangles,
-        )
-        return intersection_points
+        return mesh.displayed_triangles_to_shape_index[face], intersection
 
     def to_masks(
         self, mask_shape=None, zoom_factor=1, offset=(0, 0)
